@@ -1,0 +1,1482 @@
+#!/usr/bin/python3 -I
+"""Active thermal protection daemon for fanless Apple Silicon Macs.
+
+Monitors SoC die, battery, and board temperatures along with kernel SMC
+thermal-pressure sleep events, enforces a 5-tier hysteresis state machine
+with CPU frequency QoS caps and power-profile demotion, and cooperates with
+aurora-power-budget.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+from dataclasses import dataclass, field
+import errno
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Callable, Optional
+
+VERSION = "0.1.0"
+DEFAULT_CONFIG_PATH = "/etc/aurora/thermal-guard.conf"
+DEFAULT_STATUS_PATH = "/run/aurora-thermal-guard/status.json"
+MAX_FREQ_RELEASE_KHZ = 2147483647
+
+TIER_NORMAL = 0
+TIER_WARM = 1
+TIER_HOT = 2
+TIER_CRITICAL = 3
+TIER_EMERGENCY = 4
+
+TIER_NAMES = {
+    TIER_NORMAL: "NORMAL",
+    TIER_WARM: "WARM",
+    TIER_HOT: "HOT",
+    TIER_CRITICAL: "CRITICAL",
+    TIER_EMERGENCY: "EMERGENCY",
+}
+
+VALID_MODES = ("auto", "always", "off")
+
+BOARD_SENSOR_LABELS = frozenset({
+    "Charge Regulator Temp",
+    "NAND Flash Temperature",
+    "WiFi/BT Module Temp",
+})
+BATTERY_HOTSPOT_LABEL = "Battery Hotspot"
+DIE_THERMAL_ZONE_TYPES = frozenset({"apple-pmp-die", "macsmc_soc_die"})
+BATTERY_THERMAL_ZONE_TYPES = frozenset({"macsmc-battery"})
+
+SMC_SLEEP_RE = re.compile(
+    r"SMC Thermal pressure initiated Sleep|systemctl: sleep OS \(1\)"
+)
+
+KERNEL_TO_PPD_PROFILE = {
+    "low-power": "power-saver",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+PPD_TO_KERNEL_PROFILE = {
+    "power-saver": "low-power",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+
+# Reasonable temperature bounds in millidegrees Celsius.
+TEMP_MIN_MC = 1
+TEMP_MAX_MC = 150000
+
+LOG = logging.getLogger("aurora-thermal-guard")
+
+
+class ConfigError(ValueError):
+    """Raised when the configuration file contains invalid syntax or values."""
+
+
+@dataclass
+class SystemPaths:
+    """Filesystem roots used for hardware discovery and telemetry."""
+
+    dt_model: Path = Path("/proc/device-tree/model")
+    dt_compatible: Path = Path("/proc/device-tree/compatible")
+    hwmon_dir: Path = Path("/sys/class/hwmon")
+    thermal_dir: Path = Path("/sys/class/thermal")
+    cpufreq_dir: Path = Path("/sys/devices/system/cpu/cpufreq")
+    platform_profile_dir: Path = Path("/sys/class/platform-profile")
+    power_supply_dir: Path = Path("/sys/class/power_supply")
+    run_user_dir: Path = Path("/run/user")
+
+
+@dataclass
+class Config:
+    """Runtime configuration for aurora-thermal-guard."""
+
+    mode: str = "auto"
+    poll_interval_normal_s: float = 1.0
+    poll_interval_active_s: float = 0.5
+    disallow_performance_on_fanless: bool = True
+    profile_check_interval_s: float = 5.0
+    status_file: str = DEFAULT_STATUS_PATH
+
+    tier1_die_c: float = 82.0
+    tier1_battery_c: float = 43.0
+    tier1_board_c: float = 65.0
+    tier1_release_die_c: float = 76.0
+    tier1_release_battery_c: float = 41.0
+    tier1_release_board_c: float = 60.0
+    tier1_hold_s: float = 10.0
+    tier1_p_ratio: float = 0.75
+
+    tier2_die_c: float = 88.0
+    tier2_battery_c: float = 45.0
+    tier2_board_c: float = 70.0
+    tier2_release_die_c: float = 82.0
+    tier2_release_battery_c: float = 43.0
+    tier2_release_board_c: float = 65.0
+    tier2_hold_s: float = 12.0
+    tier2_p_ratio: float = 0.59
+    tier2_e_ratio: float = 0.76
+
+    tier3_die_c: float = 94.0
+    tier3_battery_c: float = 47.0
+    tier3_board_c: float = 75.0
+    tier3_release_die_c: float = 86.0
+    tier3_release_battery_c: float = 44.0
+    tier3_release_board_c: float = 68.0
+    tier3_hold_s: float = 15.0
+    tier3_p_ratio: float = 0.41
+    tier3_e_ratio: float = 0.52
+
+    tier4_die_c: float = 100.0
+    tier4_release_die_c: float = 88.0
+    tier4_release_battery_c: float = 44.0
+    tier4_release_board_c: float = 68.0
+    tier4_hold_s: float = 20.0
+
+    smc_event_cooldown_s: float = 20.0
+    notify_enabled: bool = True
+    notify_cooldown_s: float = 60.0
+    emergency_suspend: bool = True
+    smc_sleep_grace_s: float = 15.0
+    emergency_die_suspend_c: float = 108.0
+    emergency_die_suspend_s: float = 10.0
+    enable_journal_watcher: bool = True
+
+
+_BOOL_TRUE = frozenset({"true", "yes", "on", "1"})
+_BOOL_FALSE = frozenset({"false", "no", "off", "0"})
+
+
+def _parse_bool(value: str, key: str) -> bool:
+    low = value.lower()
+    if low in _BOOL_TRUE:
+        return True
+    if low in _BOOL_FALSE:
+        return False
+    raise ConfigError(f"Invalid boolean for '{key}': {value!r}")
+
+
+def _strip_inline_comment(line: str) -> str:
+    """Strip # or ; comments only when at line start or preceded by whitespace."""
+    out = []
+    for idx, ch in enumerate(line):
+        if ch in ("#", ";") and (idx == 0 or line[idx - 1].isspace()):
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def validate_config(cfg: Config) -> None:
+    """Validate logical consistency of configuration values."""
+    if cfg.mode not in VALID_MODES:
+        raise ConfigError(f"mode must be one of {VALID_MODES}, got {cfg.mode!r}")
+
+    for key in (
+        "poll_interval_normal_s",
+        "poll_interval_active_s",
+        "profile_check_interval_s",
+        "tier1_hold_s",
+        "tier2_hold_s",
+        "tier3_hold_s",
+        "tier4_hold_s",
+        "smc_event_cooldown_s",
+        "notify_cooldown_s",
+        "smc_sleep_grace_s",
+        "emergency_die_suspend_s",
+    ):
+        val = getattr(cfg, key)
+        if val <= 0:
+            raise ConfigError(f"{key} must be > 0, got {val}")
+
+    for key in (
+        "tier1_p_ratio",
+        "tier2_p_ratio",
+        "tier2_e_ratio",
+        "tier3_p_ratio",
+        "tier3_e_ratio",
+    ):
+        val = getattr(cfg, key)
+        if not (0.0 < val <= 1.0):
+            raise ConfigError(f"{key} must be in (0, 1], got {val}")
+
+    if not cfg.status_file or not cfg.status_file.startswith("/"):
+        raise ConfigError(
+            f"status_file must be an absolute path, got {cfg.status_file!r}"
+        )
+
+    pairs = [
+        ("tier1_release_die_c", "tier1_die_c"),
+        ("tier1_release_battery_c", "tier1_battery_c"),
+        ("tier1_release_board_c", "tier1_board_c"),
+        ("tier2_release_die_c", "tier2_die_c"),
+        ("tier2_release_battery_c", "tier2_battery_c"),
+        ("tier2_release_board_c", "tier2_board_c"),
+        ("tier3_release_die_c", "tier3_die_c"),
+        ("tier3_release_battery_c", "tier3_battery_c"),
+        ("tier3_release_board_c", "tier3_board_c"),
+        ("tier4_release_die_c", "tier4_die_c"),
+    ]
+    for rel_key, trig_key in pairs:
+        if getattr(cfg, rel_key) >= getattr(cfg, trig_key):
+            raise ConfigError(
+                f"{rel_key} ({getattr(cfg, rel_key)}) must be < "
+                f"{trig_key} ({getattr(cfg, trig_key)})"
+            )
+
+    if not (cfg.tier1_die_c <= cfg.tier2_die_c <= cfg.tier3_die_c <= cfg.tier4_die_c):
+        raise ConfigError("Die thresholds must be non-decreasing across tiers 1..4")
+    if cfg.emergency_die_suspend_c < cfg.tier4_die_c:
+        raise ConfigError(
+            "emergency_die_suspend_c must be >= tier4_die_c"
+        )
+    if not (cfg.tier1_battery_c <= cfg.tier2_battery_c <= cfg.tier3_battery_c):
+        raise ConfigError("Battery thresholds must be non-decreasing across tiers 1..3")
+    if not (cfg.tier1_board_c <= cfg.tier2_board_c <= cfg.tier3_board_c):
+        raise ConfigError("Board thresholds must be non-decreasing across tiers 1..3")
+
+
+def load_config(path: str | Path, *, allow_missing: bool = False) -> Config:
+    """Parse a flat or sectioned key=value configuration file."""
+    cfg = Config()
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        if allow_missing:
+            return cfg
+        raise ConfigError(f"Config file not found: {cfg_path}")
+
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"Failed to read config file {cfg_path}: {exc}") from exc
+
+    defaults = Config()
+    valid_keys = defaults.__dataclass_fields__
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = _strip_inline_comment(raw_line.strip())
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            continue
+        if "=" not in line:
+            raise ConfigError(f"{cfg_path}:{lineno}: expected 'key = value', got {raw_line!r}")
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            raise ConfigError(f"{cfg_path}:{lineno}: empty key")
+        if key not in valid_keys:
+            raise ConfigError(f"{cfg_path}:{lineno}: unknown config key '{key}'")
+
+        default_val = getattr(defaults, key)
+        if isinstance(default_val, bool):
+            parsed = _parse_bool(value, key)
+        elif isinstance(default_val, float):
+            try:
+                parsed = float(value)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"{cfg_path}:{lineno}: invalid float for '{key}': {value!r}"
+                ) from exc
+        elif isinstance(default_val, int):
+            try:
+                parsed = int(value)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"{cfg_path}:{lineno}: invalid int for '{key}': {value!r}"
+                ) from exc
+        else:
+            parsed = value.strip('"').strip("'")
+
+        setattr(cfg, key, parsed)
+
+    validate_config(cfg)
+    return cfg
+
+
+def _read_text(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip("\x00 \t\r\n")
+    except OSError:
+        return None
+
+
+def _read_int(path: Path) -> Optional[int]:
+    txt = _read_text(path)
+    if txt is None or not txt:
+        return None
+    try:
+        return int(txt)
+    except ValueError:
+        return None
+
+
+def _read_null_list(path: Path) -> list[str]:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", errors="replace").strip() for part in raw.split(b"\x00") if part.strip()]
+
+
+@dataclass
+class DeviceInfo:
+    """Hardware identification and fanless detection outcome."""
+
+    model: str
+    compatible: list[str]
+    is_apple_silicon: bool
+    fan_count: int
+    has_system_battery: bool
+    is_fanless_mac: bool
+    reason: str
+
+
+def detect_device(paths: SystemPaths) -> DeviceInfo:
+    """Detect Apple Silicon hardware and whether the machine is a fanless Mac."""
+    model = _read_text(paths.dt_model) or "Unknown"
+    compatible = _read_null_list(paths.dt_compatible)
+    is_apple = "apple,arm-platform" in compatible
+
+    fan_count = 0
+    if paths.hwmon_dir.is_dir():
+        for hwmon in sorted(paths.hwmon_dir.iterdir()):
+            try:
+                for entry in hwmon.iterdir():
+                    if entry.name.startswith("fan") and entry.name.endswith("_input"):
+                        fan_count += 1
+            except OSError:
+                continue
+
+    has_system_battery = False
+    if paths.power_supply_dir.is_dir():
+        for psy in sorted(paths.power_supply_dir.iterdir()):
+            psy_type = _read_text(psy / "type")
+            if psy_type != "Battery":
+                continue
+            scope = _read_text(psy / "scope")
+            if scope == "Device" or psy.name.startswith("hidpp_"):
+                continue
+            has_system_battery = True
+            break
+
+    is_air = "macbook air" in model.lower()
+    if not is_apple:
+        is_fanless = False
+        reason = "not Apple Silicon (missing apple,arm-platform compatible string)"
+    elif fan_count > 0:
+        is_fanless = False
+        reason = f"active fan(s) detected ({fan_count} fan*_input)"
+    elif is_air:
+        is_fanless = True
+        reason = f"fanless MacBook Air ({model})"
+    elif has_system_battery:
+        is_fanless = True
+        reason = f"fanless battery-powered Apple Silicon Mac ({model})"
+    else:
+        is_fanless = False
+        reason = f"no battery and not a MacBook Air ({model}); assuming desktop Mac"
+
+    return DeviceInfo(
+        model=model,
+        compatible=compatible,
+        is_apple_silicon=is_apple,
+        fan_count=fan_count,
+        has_system_battery=has_system_battery,
+        is_fanless_mac=is_fanless,
+        reason=reason,
+    )
+
+
+def should_activate(mode: str, device: DeviceInfo) -> tuple[bool, str]:
+    """Return whether active thermal protection should run."""
+    if mode == "off":
+        return False, "disabled via config (mode = off)"
+    if mode == "always":
+        return True, "forced enabled via config (mode = always)"
+    if device.is_fanless_mac:
+        return True, f"auto-activated: {device.reason}"
+    return False, f"auto-mode inactive: {device.reason}"
+
+
+@dataclass
+class SensorReading:
+    """Aggregated thermal telemetry for one polling cycle."""
+
+    die_c: Optional[float]
+    battery_c: Optional[float]
+    board_c: Optional[float]
+    raw: dict[str, float] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+
+def _read_temp_c(path: Path, label: str, errors: list[str]) -> Optional[float]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        mc = int(raw)
+    except (OSError, ValueError) as exc:
+        errors.append(f"{label}: {exc}")
+        return None
+    if not (TEMP_MIN_MC <= mc <= TEMP_MAX_MC):
+        errors.append(f"{label}: implausible {mc} mC")
+        return None
+    return round(mc / 1000.0, 2)
+
+
+def read_sensors(paths: SystemPaths) -> SensorReading:
+    """Read die, battery, and board sensors from thermal zones and hwmon."""
+    die_vals: list[float] = []
+    battery_vals: list[float] = []
+    board_vals: list[float] = []
+    raw: dict[str, float] = {}
+    errors: list[str] = []
+
+    # Thermal zones
+    if paths.thermal_dir.is_dir():
+        for tz in sorted(paths.thermal_dir.iterdir()):
+            if not tz.name.startswith("thermal_zone"):
+                continue
+            tz_type = _read_text(tz / "type")
+            if not tz_type:
+                continue
+            if tz_type in DIE_THERMAL_ZONE_TYPES:
+                key = f"tz:{tz.name}:{tz_type}"
+                val = _read_temp_c(tz / "temp", key, errors)
+                if val is not None:
+                    raw[key] = val
+                    die_vals.append(val)
+            elif tz_type in BATTERY_THERMAL_ZONE_TYPES:
+                key = f"tz:{tz.name}:{tz_type}"
+                val = _read_temp_c(tz / "temp", key, errors)
+                if val is not None:
+                    raw[key] = val
+                    battery_vals.append(val)
+
+    # Hwmon devices
+    if paths.hwmon_dir.is_dir():
+        for hwmon in sorted(paths.hwmon_dir.iterdir()):
+            name = _read_text(hwmon / "name")
+            if not name:
+                continue
+            if name not in ("apple_pmp", "macsmc_hwmon", "macsmc_soc_die", "macsmc_battery"):
+                continue
+            try:
+                temp_files = sorted(hwmon.glob("temp*_input"))
+            except OSError:
+                continue
+            for tf in temp_files:
+                base = tf.name[:-len("_input")]
+                label = _read_text(hwmon / f"{base}_label") or base
+                key = f"hwmon:{name}:{label}"
+                if name == "apple_pmp":
+                    val = _read_temp_c(tf, key, errors)
+                    if val is not None:
+                        raw[key] = val
+                        die_vals.append(val)
+                elif name == "macsmc_hwmon":
+                    if label == BATTERY_HOTSPOT_LABEL:
+                        val = _read_temp_c(tf, key, errors)
+                        if val is not None:
+                            raw[key] = val
+                            battery_vals.append(val)
+                    elif label in BOARD_SENSOR_LABELS:
+                        val = _read_temp_c(tf, key, errors)
+                        if val is not None:
+                            raw[key] = val
+                            board_vals.append(val)
+                    elif label.startswith("SoC die"):
+                        # Keep diagnostic visibility without duplicating die zone unnecessarily
+                        # unless die_vals would be empty; include only valid readings in raw.
+                        val = _read_temp_c(tf, key, errors)
+                        if val is not None:
+                            raw[key] = val
+                            die_vals.append(val)
+
+    return SensorReading(
+        die_c=max(die_vals) if die_vals else None,
+        battery_c=max(battery_vals) if battery_vals else None,
+        board_c=max(board_vals) if board_vals else None,
+        raw=raw,
+        errors=errors,
+    )
+
+
+@dataclass
+class CpuPolicy:
+    """Represents a cpufreq policy / CPU cluster."""
+
+    name: str
+    path: Path
+    cpus: str
+    min_freq: int
+    max_freq: int
+    available_freqs: list[int]
+    is_p_core: bool
+
+
+def discover_cpu_policies(paths: SystemPaths) -> list[CpuPolicy]:
+    """Discover cpufreq policies and classify P-core vs E-core clusters."""
+    policies: list[CpuPolicy] = []
+    if not paths.cpufreq_dir.is_dir():
+        return policies
+
+    for entry in sorted(paths.cpufreq_dir.iterdir()):
+        if not entry.name.startswith("policy"):
+            continue
+        min_f = _read_int(entry / "cpuinfo_min_freq")
+        max_f = _read_int(entry / "cpuinfo_max_freq")
+        if min_f is None or max_f is None or max_f <= 0:
+            continue
+        avail_txt = _read_text(entry / "scaling_available_frequencies") or ""
+        avail = sorted({int(x) for x in avail_txt.split() if x.isdigit()})
+        cpus = _read_text(entry / "affected_cpus") or ""
+        policies.append(
+            CpuPolicy(
+                name=entry.name,
+                path=entry,
+                cpus=cpus,
+                min_freq=min_f,
+                max_freq=max_f,
+                available_freqs=avail,
+                is_p_core=False,
+            )
+        )
+
+    if policies:
+        highest_max = max(p.max_freq for p in policies)
+        for pol in policies:
+            pol.is_p_core = (len(policies) == 1) or (pol.max_freq == highest_max)
+
+    return policies
+
+
+def snap_freq(ratio: float, policy: CpuPolicy) -> int:
+    """Compute highest valid OPP <= ratio * cpuinfo_max_freq."""
+    target = int(policy.max_freq * ratio)
+    if policy.available_freqs:
+        candidates = [f for f in policy.available_freqs if f <= target]
+        if candidates:
+            return max(candidates)
+        return min(policy.available_freqs)
+    return max(policy.min_freq, min(policy.max_freq, target))
+
+
+def find_apple_clpc_profile_path(paths: SystemPaths) -> Optional[Path]:
+    """Locate the apple-clpc platform_profile sysfs 'profile' file."""
+    if not paths.platform_profile_dir.is_dir():
+        return None
+    for entry in sorted(paths.platform_profile_dir.iterdir()):
+        if _read_text(entry / "name") == "apple-clpc":
+            prof = entry / "profile"
+            if prof.exists():
+                return prof
+    return None
+
+
+def compute_target_caps(tier: int, policies: list[CpuPolicy], cfg: Config) -> dict[str, int]:
+    """Return desired scaling_max_freq (kHz) per policy name for a given tier."""
+    caps: dict[str, int] = {}
+    if tier == TIER_NORMAL:
+        return caps
+    for pol in policies:
+        if tier == TIER_WARM:
+            if pol.is_p_core:
+                caps[pol.name] = snap_freq(cfg.tier1_p_ratio, pol)
+        elif tier == TIER_HOT:
+            ratio = cfg.tier2_p_ratio if pol.is_p_core else cfg.tier2_e_ratio
+            caps[pol.name] = snap_freq(ratio, pol)
+        elif tier == TIER_CRITICAL:
+            ratio = cfg.tier3_p_ratio if pol.is_p_core else cfg.tier3_e_ratio
+            caps[pol.name] = snap_freq(ratio, pol)
+        elif tier >= TIER_EMERGENCY:
+            caps[pol.name] = pol.min_freq
+    return caps
+
+
+class JournalWatcher:
+    """Background thread tailing kernel journal for SMC thermal pressure sleep events."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._thread: Optional[threading.Thread] = None
+        self._event_count = 0
+        self._first_event_ts: Optional[float] = None
+        self._last_event_ts: Optional[float] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="journal-watcher", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def record_line(self, line: str, cooldown_s: float) -> bool:
+        """Inspect a kernel log line; return True if it matched an SMC sleep event."""
+        if not SMC_SLEEP_RE.search(line):
+            return False
+        now = self._clock()
+        with self._lock:
+            if (
+                self._last_event_ts is None
+                or (now - self._last_event_ts) > cooldown_s
+            ):
+                self._first_event_ts = now
+            self._last_event_ts = now
+            self._event_count += 1
+        LOG.warning("Detected kernel SMC thermal pressure event: %s", line.strip())
+        return True
+
+    def snapshot(self) -> tuple[int, Optional[float], Optional[float]]:
+        with self._lock:
+            return self._event_count, self._first_event_ts, self._last_event_ts
+
+    def _run(self) -> None:
+        journalctl = shutil.which("journalctl") or "/usr/bin/journalctl"
+        while not self._stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    [journalctl, "-k", "-f", "-n", "0", "-o", "cat"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    errors="replace",
+                )
+            except OSError as exc:
+                LOG.warning("Failed to start journalctl watcher: %s", exc)
+                self._stop_event.wait(5.0)
+                continue
+
+            with self._lock:
+                self._proc = proc
+
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
+                    # Default cooldown for burst grouping inside watcher; state machine
+                    # uses config's smc_event_cooldown_s.
+                    self.record_line(line, cooldown_s=20.0)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+
+            if not self._stop_event.is_set():
+                self._stop_event.wait(2.0)
+
+
+class SystemActions:
+    """Side-effect boundary for sysfs writes, PPD calls, notifications, and suspend."""
+
+    def __init__(self, paths: SystemPaths, *, dry_run: bool = False) -> None:
+        self.paths = paths
+        self.dry_run = dry_run
+        self._ppd_bin = (
+            "/usr/bin/powerprofilesctl"
+            if os.path.exists("/usr/bin/powerprofilesctl")
+            else shutil.which("powerprofilesctl")
+        )
+        self._systemctl_bin = (
+            "/usr/bin/systemctl"
+            if os.path.exists("/usr/bin/systemctl")
+            else shutil.which("systemctl")
+        )
+        self._notify_bin = (
+            "/usr/bin/notify-send"
+            if os.path.exists("/usr/bin/notify-send")
+            else shutil.which("notify-send")
+        )
+
+    def read_sysfs_profile(self) -> Optional[str]:
+        prof_path = find_apple_clpc_profile_path(self.paths)
+        if prof_path is None:
+            return None
+        raw = _read_text(prof_path)
+        if raw is None:
+            return None
+        return KERNEL_TO_PPD_PROFILE.get(raw, raw)
+
+    def read_ppd_profile(self) -> Optional[str]:
+        if not self._ppd_bin:
+            return None
+        try:
+            res = subprocess.run(
+                [self._ppd_bin, "get"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                val = res.stdout.strip()
+                if val:
+                    return val
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def set_profile(self, ppd_profile: str) -> bool:
+        if ppd_profile not in ("balanced", "power-saver"):
+            raise ValueError(f"Refusing to set disallowed profile: {ppd_profile!r}")
+        if self.dry_run:
+            LOG.info("[dry-run] Would set power profile to %s", ppd_profile)
+            return True
+
+        if self._ppd_bin:
+            try:
+                res = subprocess.run(
+                    [self._ppd_bin, "set", ppd_profile],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+                LOG.debug("powerprofilesctl set %s failed: %s", ppd_profile, res.stderr.strip())
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                LOG.debug("powerprofilesctl set %s error: %s", ppd_profile, exc)
+
+        prof_path = find_apple_clpc_profile_path(self.paths)
+        kernel_prof = PPD_TO_KERNEL_PROFILE.get(ppd_profile)
+        if prof_path is not None and kernel_prof:
+            try:
+                prof_path.write_text(f"{kernel_prof}\n", encoding="utf-8")
+                return True
+            except OSError as exc:
+                LOG.warning("Failed to write %s to %s: %s", kernel_prof, prof_path, exc)
+        return False
+
+    def write_scaling_max_freq(self, policy: CpuPolicy, khz: int) -> bool:
+        if self.dry_run:
+            LOG.info("[dry-run] Would set %s/scaling_max_freq = %d", policy.name, khz)
+            return True
+        target = policy.path / "scaling_max_freq"
+        try:
+            target.write_text(f"{khz}\n", encoding="utf-8")
+            return True
+        except OSError as exc:
+            LOG.warning("Failed to write %d to %s: %s", khz, target, exc)
+            return False
+
+    def release_scaling_max_freq(self, policy: CpuPolicy) -> bool:
+        if self.dry_run:
+            LOG.info(
+                "[dry-run] Would release %s/scaling_max_freq (%d -> fallback %d)",
+                policy.name,
+                MAX_FREQ_RELEASE_KHZ,
+                policy.max_freq,
+            )
+            return True
+        target = policy.path / "scaling_max_freq"
+        try:
+            target.write_text(f"{MAX_FREQ_RELEASE_KHZ}\n", encoding="utf-8")
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.ERANGE):
+                try:
+                    target.write_text(f"{policy.max_freq}\n", encoding="utf-8")
+                    return True
+                except OSError as exc2:
+                    LOG.warning("Fallback release failed for %s: %s", target, exc2)
+                    return False
+            LOG.warning("Failed to release %s: %s", target, exc)
+            return False
+
+    def notify(self, title: str, body: str) -> None:
+        if self.dry_run:
+            LOG.info("[dry-run] Would notify: %s - %s", title, body)
+            return
+        if not self._notify_bin:
+            return
+        # Best-effort notification to active desktop session(s)
+        if os.geteuid() != 0:
+            try:
+                subprocess.Popen(
+                    [self._notify_bin, "-u", "critical", "-a", "aurora-thermal-guard", title, body],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+            return
+
+        if not self.paths.run_user_dir.is_dir():
+            return
+        runuser = shutil.which("runuser") or "/usr/sbin/runuser"
+        for user_dir in sorted(self.paths.run_user_dir.iterdir()):
+            if not user_dir.name.isdigit():
+                continue
+            uid = int(user_dir.name)
+            if uid < 1000:
+                continue
+            bus = user_dir / "bus"
+            if not bus.exists():
+                continue
+            try:
+                env = {
+                    "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}",
+                    "PATH": "/usr/bin:/bin",
+                }
+                if os.path.exists(runuser):
+                    import pwd
+
+                    username = pwd.getpwuid(uid).pw_name
+                    subprocess.Popen(
+                        [
+                            runuser,
+                            "-u",
+                            username,
+                            "--",
+                            "env",
+                            f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
+                            self._notify_bin,
+                            "-u",
+                            "critical",
+                            "-a",
+                            "aurora-thermal-guard",
+                            title,
+                            body,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=env,
+                    )
+            except (OSError, KeyError):
+                continue
+
+    def suspend(self) -> bool:
+        if self.dry_run:
+            LOG.warning("[dry-run] Would invoke systemctl suspend (emergency thermal backstop)")
+            return True
+        if not self._systemctl_bin:
+            LOG.error("systemctl not found; cannot trigger emergency suspend")
+            return False
+        LOG.critical("Invoking clean emergency suspend via systemctl suspend")
+        try:
+            res = subprocess.run(
+                [self._systemctl_bin, "suspend"],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+            LOG.error("systemctl suspend failed: %s", res.stderr.strip())
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            LOG.error("systemctl suspend error: %s", exc)
+        return False
+
+
+def write_status_atomic(status_path: str | Path, payload: dict) -> bool:
+    """Atomically write JSON status via temporary file in the same directory."""
+    dest = Path(status_path)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".status.", suffix=".tmp", dir=str(dest.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return True
+    except OSError as exc:
+        LOG.debug("Unable to write status file %s: %s", dest, exc)
+        return False
+
+
+class ThermalGuard:
+    """5-tier thermal protection state machine and control loop."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        paths: Optional[SystemPaths] = None,
+        actions: Optional[SystemActions] = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        dry_run: bool = False,
+        device: Optional[DeviceInfo] = None,
+        policies: Optional[list[CpuPolicy]] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.paths = paths or SystemPaths()
+        self.actions = actions or SystemActions(self.paths, dry_run=dry_run)
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.dry_run = dry_run
+
+        self.device = device or detect_device(self.paths)
+        self.active, self.active_reason = should_activate(cfg.mode, self.device)
+        self.policies = policies if policies is not None else discover_cpu_policies(self.paths)
+        self._policy_map = {p.name: p for p in self.policies}
+
+        self.tier: int = TIER_NORMAL
+        self.active_caps: dict[str, int] = {}
+        self.active_profile: Optional[str] = None
+        self.saved_profile: Optional[str] = None
+        self.performance_demotions: int = 0
+        self.suspend_triggered: bool = False
+
+        self._below_release_since: dict[int, Optional[float]] = {
+            TIER_WARM: None,
+            TIER_HOT: None,
+            TIER_CRITICAL: None,
+            TIER_EMERGENCY: None,
+        }
+        self._emergency_die_since: Optional[float] = None
+        self._last_ppd_check_ts: Optional[float] = None
+        self._last_notify_ts: Optional[float] = None
+        self._start_ts = self.clock()
+        self._last_sensors = SensorReading(None, None, None)
+
+        self._smc_event_count = 0
+        self._smc_first_event_ts: Optional[float] = None
+        self._smc_last_event_ts: Optional[float] = None
+
+        self.journal_watcher: Optional[JournalWatcher] = None
+        self._cleaned_up = False
+
+    def record_smc_event(self, ts: Optional[float] = None) -> None:
+        """Record an SMC thermal pressure sleep event directly (also used by tests)."""
+        now = self.clock() if ts is None else ts
+        if (
+            self._smc_last_event_ts is None
+            or (now - self._smc_last_event_ts) > self.cfg.smc_event_cooldown_s
+        ):
+            self._smc_first_event_ts = now
+        self._smc_last_event_ts = now
+        self._smc_event_count += 1
+
+    def _sync_journal_watcher(self) -> None:
+        if self.journal_watcher is None:
+            return
+        count, first_ts, last_ts = self.journal_watcher.snapshot()
+        if count > self._smc_event_count:
+            self._smc_event_count = count
+            self._smc_first_event_ts = first_ts
+            self._smc_last_event_ts = last_ts
+
+    def _smc_active(self, now: float) -> bool:
+        if self._smc_last_event_ts is None:
+            return False
+        return (now - self._smc_last_event_ts) <= self.cfg.smc_event_cooldown_s
+
+    def _highest_triggered_tier(self, sensors: SensorReading, now: float) -> int:
+        die = sensors.die_c
+        bat = sensors.battery_c
+        brd = sensors.board_c
+        c = self.cfg
+
+        if (die is not None and die >= c.tier4_die_c) or self._smc_active(now):
+            return TIER_EMERGENCY
+        if (
+            (die is not None and die >= c.tier3_die_c)
+            or (bat is not None and bat >= c.tier3_battery_c)
+            or (brd is not None and brd >= c.tier3_board_c)
+        ):
+            return TIER_CRITICAL
+        if (
+            (die is not None and die >= c.tier2_die_c)
+            or (bat is not None and bat >= c.tier2_battery_c)
+            or (brd is not None and brd >= c.tier2_board_c)
+        ):
+            return TIER_HOT
+        if (
+            (die is not None and die >= c.tier1_die_c)
+            or (bat is not None and bat >= c.tier1_battery_c)
+            or (brd is not None and brd >= c.tier1_board_c)
+        ):
+            return TIER_WARM
+        return TIER_NORMAL
+
+    def _below_release_for_tier(self, tier: int, sensors: SensorReading, now: float) -> bool:
+        die = sensors.die_c
+        bat = sensors.battery_c
+        brd = sensors.board_c
+        c = self.cfg
+
+        def below(val: Optional[float], limit: float) -> bool:
+            return val is None or val < limit
+
+        if tier == TIER_EMERGENCY:
+            return (
+                below(die, c.tier4_release_die_c)
+                and below(bat, c.tier4_release_battery_c)
+                and below(brd, c.tier4_release_board_c)
+                and not self._smc_active(now)
+            )
+        if tier == TIER_CRITICAL:
+            return (
+                below(die, c.tier3_release_die_c)
+                and below(bat, c.tier3_release_battery_c)
+                and below(brd, c.tier3_release_board_c)
+            )
+        if tier == TIER_HOT:
+            return (
+                below(die, c.tier2_release_die_c)
+                and below(bat, c.tier2_release_battery_c)
+                and below(brd, c.tier2_release_board_c)
+            )
+        if tier == TIER_WARM:
+            return (
+                below(die, c.tier1_release_die_c)
+                and below(bat, c.tier1_release_battery_c)
+                and below(brd, c.tier1_release_board_c)
+            )
+        return True
+
+    def _hold_time_for_tier(self, tier: int) -> float:
+        if tier == TIER_EMERGENCY:
+            return self.cfg.tier4_hold_s
+        if tier == TIER_CRITICAL:
+            return self.cfg.tier3_hold_s
+        if tier == TIER_HOT:
+            return self.cfg.tier2_hold_s
+        if tier == TIER_WARM:
+            return self.cfg.tier1_hold_s
+        return 0.0
+
+    def _poll_profile(self, now: float, *, force_ppd: bool = False) -> Optional[str]:
+        sysfs_prof = self.actions.read_sysfs_profile()
+        ppd_prof = None
+        if (
+            force_ppd
+            or self._last_ppd_check_ts is None
+            or (now - self._last_ppd_check_ts) >= self.cfg.profile_check_interval_s
+            or sysfs_prof == "performance"
+        ):
+            ppd_prof = self.actions.read_ppd_profile()
+            self._last_ppd_check_ts = now
+        # Prefer explicit 'performance' detection from either source.
+        if sysfs_prof == "performance" or ppd_prof == "performance":
+            return "performance"
+        if sysfs_prof is not None:
+            return sysfs_prof
+        if ppd_prof is not None:
+            return ppd_prof
+        return self.active_profile
+
+    def _enforce_performance_guard(self, profile: Optional[str]) -> Optional[str]:
+        if (
+            profile == "performance"
+            and self.cfg.disallow_performance_on_fanless
+            and (self.device.is_fanless_mac or self.cfg.mode == "always")
+        ):
+            LOG.warning(
+                "Demoting disallowed 'performance' profile to 'balanced' on fanless Mac"
+            )
+            if self.actions.set_profile("balanced"):
+                self.performance_demotions += 1
+                return "balanced"
+        return profile
+
+    def _maybe_notify(self, now: float, tier: int, sensors: SensorReading) -> None:
+        if not self.cfg.notify_enabled or tier < TIER_CRITICAL:
+            return
+        if (
+            self._last_notify_ts is not None
+            and (now - self._last_notify_ts) < self.cfg.notify_cooldown_s
+        ):
+            return
+        self._last_notify_ts = now
+        parts = []
+        if sensors.die_c is not None:
+            parts.append(f"die {sensors.die_c:.1f}C")
+        if sensors.battery_c is not None:
+            parts.append(f"battery {sensors.battery_c:.1f}C")
+        if sensors.board_c is not None:
+            parts.append(f"board {sensors.board_c:.1f}C")
+        metrics = ", ".join(parts) or "elevated temperature"
+        tier_name = TIER_NAMES[tier]
+        self.actions.notify(
+            f"Thermal Protection: {tier_name}",
+            f"Throttling CPU to prevent overheating ({metrics}).",
+        )
+
+    def _check_emergency_suspend(self, now: float, sensors: SensorReading) -> None:
+        if not self.cfg.emergency_suspend or self.suspend_triggered:
+            return
+
+        if (
+            sensors.die_c is not None
+            and sensors.die_c >= self.cfg.emergency_die_suspend_c
+        ):
+            if self._emergency_die_since is None:
+                self._emergency_die_since = now
+            elif (now - self._emergency_die_since) >= self.cfg.emergency_die_suspend_s:
+                LOG.critical(
+                    "SoC die sustained >= %.1fC for %.1fs; triggering suspend",
+                    self.cfg.emergency_die_suspend_c,
+                    self.cfg.emergency_die_suspend_s,
+                )
+                self.suspend_triggered = True
+                self.actions.suspend()
+                return
+        else:
+            self._emergency_die_since = None
+
+        if (
+            self._smc_active(now)
+            and self._smc_first_event_ts is not None
+            and (now - self._smc_first_event_ts) >= self.cfg.smc_sleep_grace_s
+        ):
+            LOG.critical(
+                "SMC thermal pressure sleep persisted for %.1fs; triggering suspend",
+                now - self._smc_first_event_ts,
+            )
+            self.suspend_triggered = True
+            self.actions.suspend()
+
+    def _apply_tier_transition(
+        self,
+        old_tier: int,
+        new_tier: int,
+        sensors: SensorReading,
+        current_profile: Optional[str],
+        now: float,
+    ) -> None:
+        LOG.warning(
+            "Thermal tier transition: %s -> %s (die=%sC battery=%sC board=%sC)",
+            TIER_NAMES[old_tier],
+            TIER_NAMES[new_tier],
+            f"{sensors.die_c:.1f}" if sensors.die_c is not None else "n/a",
+            f"{sensors.battery_c:.1f}" if sensors.battery_c is not None else "n/a",
+            f"{sensors.board_c:.1f}" if sensors.board_c is not None else "n/a",
+        )
+        # Entering >= HOT saves balanced profile (never performance).
+        if old_tier < TIER_HOT <= new_tier:
+            if current_profile == "balanced":
+                self.saved_profile = "balanced"
+            else:
+                self.saved_profile = None
+
+        # Reset hold timer for the newly entered tier.
+        for t in self._below_release_since:
+            self._below_release_since[t] = None
+
+        if new_tier == TIER_NORMAL:
+            self._release_all_caps()
+            self._emergency_die_since = None
+            if self.saved_profile == "balanced":
+                LOG.info("Restoring pre-throttle profile: balanced")
+                self.actions.set_profile("balanced")
+                self.active_profile = "balanced"
+            self.saved_profile = None
+            self.suspend_triggered = False
+
+    def _release_all_caps(self) -> None:
+        if not self.active_caps:
+            return
+        for pol_name in list(self.active_caps):
+            pol = self._policy_map.get(pol_name)
+            if pol is not None:
+                self.actions.release_scaling_max_freq(pol)
+        self.active_caps.clear()
+
+    def step(self, *, sensors: Optional[SensorReading] = None, force_ppd: bool = False) -> dict:
+        """Execute a single telemetry, policy, and state-machine tick."""
+        now = self.clock()
+        self._sync_journal_watcher()
+        reading = sensors if sensors is not None else read_sensors(self.paths)
+        self._last_sensors = reading
+
+        # Read and guard active power profile.
+        current_profile = self._poll_profile(now, force_ppd=force_ppd)
+        current_profile = self._enforce_performance_guard(current_profile)
+        self.active_profile = current_profile
+
+        old_tier = self.tier
+        triggered = self._highest_triggered_tier(reading, now)
+
+        if triggered > self.tier:
+            self.tier = triggered
+            self._apply_tier_transition(old_tier, self.tier, reading, current_profile, now)
+        elif self.tier > TIER_NORMAL:
+            if self._below_release_for_tier(self.tier, reading, now):
+                since = self._below_release_since[self.tier]
+                if since is None:
+                    self._below_release_since[self.tier] = now
+                elif (now - since) >= self._hold_time_for_tier(self.tier):
+                    self.tier -= 1
+                    self._apply_tier_transition(
+                        old_tier, self.tier, reading, current_profile, now
+                    )
+            else:
+                self._below_release_since[self.tier] = None
+
+        # Enforce active tier controls.
+        if self.tier >= TIER_HOT and self.active_profile != "power-saver":
+            if self.actions.set_profile("power-saver"):
+                self.active_profile = "power-saver"
+
+        if self.tier >= TIER_WARM:
+            caps = compute_target_caps(self.tier, self.policies, self.cfg)
+            for pol_name, khz in caps.items():
+                pol = self._policy_map.get(pol_name)
+                if pol is not None:
+                    self.actions.write_scaling_max_freq(pol, khz)
+                    self.active_caps[pol_name] = khz
+            # Release any policy no longer capped in this tier (e.g. HOT -> WARM releases E-cores)
+            for pol_name in list(self.active_caps):
+                if pol_name not in caps:
+                    pol = self._policy_map.get(pol_name)
+                    if pol is not None:
+                        self.actions.release_scaling_max_freq(pol)
+                    del self.active_caps[pol_name]
+
+        if self.tier >= TIER_CRITICAL:
+            self._maybe_notify(now, self.tier, reading)
+
+        if self.tier == TIER_EMERGENCY:
+            self._check_emergency_suspend(now, reading)
+        else:
+            self._emergency_die_since = None
+
+        return self.build_status()
+
+    def build_status(self) -> dict:
+        now = self.clock()
+        return {
+            "version": VERSION,
+            "timestamp": round(self.wall_clock(), 3),
+            "uptime_s": round(max(0.0, now - self._start_ts), 2),
+            "model": self.device.model,
+            "compatible": self.device.compatible,
+            "fanless": self.device.is_fanless_mac,
+            "fan_count": self.device.fan_count,
+            "mode": self.cfg.mode,
+            "active": self.active,
+            "active_reason": self.active_reason,
+            "dry_run": self.dry_run,
+            "tier": self.tier,
+            "tier_name": TIER_NAMES[self.tier],
+            "sensors": {
+                "die_c": self._last_sensors.die_c,
+                "battery_c": self._last_sensors.battery_c,
+                "board_c": self._last_sensors.board_c,
+                "raw": dict(sorted(self._last_sensors.raw.items())),
+                "errors": list(self._last_sensors.errors),
+            },
+            "active_caps_khz": dict(sorted(self.active_caps.items())),
+            "active_profile": self.active_profile,
+            "saved_profile": self.saved_profile,
+            "smc_event_count": self._smc_event_count,
+            "smc_last_event_ts": self._smc_last_event_ts,
+            "performance_demotions": self.performance_demotions,
+            "suspend_triggered": self.suspend_triggered,
+        }
+
+    def poll_interval(self) -> float:
+        return (
+            self.cfg.poll_interval_normal_s
+            if self.tier == TIER_NORMAL
+            else self.cfg.poll_interval_active_s
+        )
+
+    def cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        if self.journal_watcher is not None:
+            self.journal_watcher.stop()
+        if self.active_caps:
+            LOG.info("Releasing active CPU frequency caps on shutdown")
+            self._release_all_caps()
+        if self.saved_profile == "balanced":
+            LOG.info("Restoring saved 'balanced' profile on shutdown")
+            self.actions.set_profile("balanced")
+            self.saved_profile = None
+
+    def run(self, stop_event: threading.Event) -> int:
+        if not self.active:
+            LOG.info("aurora-thermal-guard inactive: %s", self.active_reason)
+            status = self.build_status()
+            write_status_atomic(self.cfg.status_file, status)
+            return 0
+
+        LOG.info(
+            "Starting aurora-thermal-guard %s on %s (%s)%s",
+            VERSION,
+            self.device.model,
+            self.active_reason,
+            " [DRY RUN]" if self.dry_run else "",
+        )
+        LOG.info(
+            "Discovered %d CPU policy(ies): %s",
+            len(self.policies),
+            ", ".join(
+                f"{p.name}({'P' if p.is_p_core else 'E'} max={p.max_freq} min={p.min_freq})"
+                for p in self.policies
+            ),
+        )
+
+        if self.cfg.enable_journal_watcher:
+            self.journal_watcher = JournalWatcher(clock=self.clock)
+            self.journal_watcher.start()
+
+        atexit.register(self.cleanup)
+        try:
+            first = True
+            while not stop_event.is_set():
+                status = self.step(force_ppd=first)
+                first = False
+                write_status_atomic(self.cfg.status_file, status)
+                stop_event.wait(self.poll_interval())
+        finally:
+            self.cleanup()
+        return 0
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="aurora-thermal-guard",
+        description="Active thermal protection daemon for fanless Apple Silicon Macs.",
+    )
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG_PATH,
+        help=f"Path to configuration file (default: {DEFAULT_CONFIG_PATH})",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Read and pretty-print the live status JSON file.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Read sensors, evaluate one tick without mutating system state, and print JSON.",
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate configuration file and exit.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Do not write sysfs, change power profiles, notify, or suspend.",
+    )
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Enable debug logging.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s: %(message)s",
+    )
+
+    if args.check_config:
+        try:
+            cfg = load_config(args.config, allow_missing=False)
+        except ConfigError as exc:
+            LOG.error("%s", exc)
+            return 1
+        print(f"Configuration OK: {args.config} (mode={cfg.mode})")
+        return 0
+
+    try:
+        cfg = load_config(args.config, allow_missing=(args.config == DEFAULT_CONFIG_PATH))
+    except ConfigError as exc:
+        LOG.error("%s", exc)
+        return 1
+
+    if args.status:
+        status_path = Path(cfg.status_file)
+        if not status_path.is_file():
+            print(
+                f"Status file not found: {status_path} (is aurora-thermal-guard running?)",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"Failed to read status file {status_path}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(data, indent=2, sort_keys=True))
+        return 0
+
+    if args.once:
+        guard = ThermalGuard(cfg, dry_run=True)
+        status = guard.step(force_ppd=True)
+        print(json.dumps(status, indent=2, sort_keys=True))
+        return 0
+
+    stop_event = threading.Event()
+
+    def _handle_signal(signum: int, _frame: object) -> None:
+        LOG.info("Received signal %d, shutting down cleanly", signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    guard = ThermalGuard(cfg, dry_run=args.dry_run)
+    return guard.run(stop_event)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

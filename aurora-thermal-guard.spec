@@ -1,0 +1,61 @@
+Name:           aurora-thermal-guard
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Active thermal protection daemon for fanless Apple Silicon Macs
+License:        MIT
+URL:            https://github.com/tuxpepe1893/aurora-thermal-guard
+Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+BuildArch:      noarch
+
+BuildRequires:  systemd-rpm-macros
+BuildRequires:  python3-devel
+BuildRequires:  python3-pytest
+Requires:       python3
+
+%description
+Active thermal protection daemon for fanless Apple Silicon Macs (such as
+MacBook Air models). Monitors SoC die, battery, and board sensors plus kernel
+SMC thermal-pressure sleep events, applies a 5-tier hysteresis state machine
+with CPU frequency QoS caps and power-profile demotion, and cooperates with
+aurora-power-budget. On fan-cooled Macs and non-Apple hardware it exits cleanly
+in auto mode.
+
+%prep
+%autosetup
+
+%build
+# Pure Python stdlib script; no compilation required.
+
+%check
+pytest -v
+
+%install
+install -D -p -m 0755 aurora-thermal-guard %{buildroot}%{_libexecdir}/aurora/aurora-thermal-guard
+install -d %{buildroot}%{_bindir}
+ln -s ../libexec/aurora/aurora-thermal-guard %{buildroot}%{_bindir}/aurora-thermal-guard
+install -D -p -m 0644 thermal-guard.conf %{buildroot}%{_sysconfdir}/aurora/thermal-guard.conf
+install -D -p -m 0644 aurora-thermal-guard.service %{buildroot}%{_unitdir}/aurora-thermal-guard.service
+install -D -p -m 0644 90-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/90-aurora-thermal-guard.preset
+
+%post
+%systemd_post aurora-thermal-guard.service
+
+%preun
+%systemd_preun aurora-thermal-guard.service
+
+%postun
+%systemd_postun_with_restart aurora-thermal-guard.service
+
+%files
+%license LICENSE
+%doc README.md
+%{_libexecdir}/aurora/aurora-thermal-guard
+%{_bindir}/aurora-thermal-guard
+%config(noreplace) %{_sysconfdir}/aurora/thermal-guard.conf
+%{_unitdir}/aurora-thermal-guard.service
+%{_presetdir}/90-aurora-thermal-guard.preset
+
+%changelog
+* Fri Dec 25 2026 tuxpepe1893 <tuxpepe1893@users.noreply.github.com> - 0.1.0-1
+- Initial release with 5-tier thermal state machine, fanless Mac auto-detection,
+  performance profile guard, SMC sleep watcher, and aurora-power-budget cooperation.

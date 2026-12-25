@@ -1,0 +1,20 @@
+[Unit]
+Description=Active thermal protection for fanless Apple Silicon Macs
+Documentation=https://github.com/tuxpepe1893/aurora-thermal-guard
+ConditionFirmware=device-tree-compatible(apple,arm-platform)
+# Let multi-user.target pull in this service without waiting for it.
+After=multi-user.target power-profiles-daemon.service aurora-power-budget.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/aurora/aurora-thermal-guard
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=aurora-thermal-guard
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

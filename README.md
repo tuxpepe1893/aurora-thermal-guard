@@ -1,0 +1,96 @@
+# aurora-thermal-guard
+
+Active thermal protection daemon for fanless Apple Silicon Macs running Aurora Fedora.
+
+`aurora-thermal-guard` is a standalone, zero-dependency Python 3 (`#!/usr/bin/python3 -I`) systemd service that monitors SoC die, battery, and board temperatures alongside kernel SMC thermal-pressure sleep events, applies a 5-tier hysteresis state machine with CPU frequency QoS caps and power-profile demotion, and cooperates cleanly with `aurora-power-budget`.
+
+## Problem Statement
+
+On fanless MacBook Air models running Linux, sustained heavy CPU/GPU workloads can push the SoC, battery, or board temperatures far above comfortable or safe envelopes before passive thermal limits engage. Without an active userspace thermal policy, the first hard protection event is often an abrupt kernel-initiated SMC thermal-pressure sleep (`SMC Thermal pressure initiated Sleep`).
+
+## J715 (MacBook Air 15-inch, M4, 2025) Root Cause Analysis
+
+On `apple,j715` / `apple,t8132` running kernel `7.4.0-95.fc45.aurora.sprr.aarch64`:
+
+- **No active cooling:** Zero `fan*_input` channels exist under `/sys/class/hwmon/hwmon*/`.
+- **Disabled SoC thermal zone:** `thermal_zone1` (`macsmc_soc_die`) is exposed with `mode=disabled`.
+- **High passive trip points:** `thermal_zone2` (`apple-pmp-die`) uses `step_wise` with trip points at **106 / 110 / 120 °C**, leaving no proactive margin for battery soak or board components (`Charge Regulator Temp`, `NAND Flash Temperature`, `WiFi/BT Module Temp`).
+- **Boost OPP mismatch:** `policy0` (P-cores, CPUs `0,7,8,9`) reports `cpuinfo_max_freq = 4464000` kHz while `scaling_available_frequencies` tops out at `4104000` kHz. Snapping ratios against `cpuinfo_max_freq` guarantees predictable, valid OPPs.
+- **Faulty PMP channels:** `apple_pmp` channels `temp5_input` (`Tp000m`) and `temp6_input` (`Tp001m`) return `ENODATA` (`No data available`) and must be skipped gracefully without breaking telemetry.
+- **Performance profile risk:** `apple-clpc` exposes `low-power balanced performance`. Running `performance` on a fanless chassis accelerates heat soak unnecessarily, so `aurora-thermal-guard` demotes it to `balanced` when enabled.
+
+## Architecture & 5-Tier State Machine
+
+- **Auto-detection:** Activates in `mode = auto` only on Apple Silicon (`apple,arm-platform`) machines with zero `fan*_input` sensors and either `"MacBook Air"` in `/proc/device-tree/model` or a system battery (`type=Battery`, excluding peripheral batteries such as `hidpp_battery_*`). Exits cleanly (`0`) on fan-cooled Macs, desktops, and non-Apple hardware so bundling by default in Aurora Fedora is safe.
+- **Polling:** `1.0 s` in `NORMAL`, `0.5 s` in Tier >= 1.
+- **Escalation vs. Release:** Jumps immediately **up** to the highest triggered tier on spikes. Steps **down** one tier at a time only after all release thresholds for the current tier remain satisfied for the hold duration.
+- **Kernel Log Watcher:** Background thread tailing `journalctl -k -f -n 0 -o cat` matching `SMC Thermal pressure initiated Sleep` and `systemctl: sleep OS (1)`.
+- **Cooperation with `aurora-power-budget`:** Never writes `scaling_max_freq` in Tier 0 (`NORMAL`). Re-asserts active caps on every tick while Tier >= 1. Releases caps (`2147483647`, falling back to `cpuinfo_max_freq` on `EINVAL`/`ERANGE`) on return to Tier 0 and on clean shutdown (`SIGTERM`/`SIGINT`).
+
+| Tier | Name | Trigger (OR) | Release (AND) + Hold | P-core Cap (M4 J715) | E-core Cap (M4 J715) | Profile & Actions |
+|---:|---|---|---|---|---|---|
+| 0 | `NORMAL` | — | — | None | None | User profile (`performance` demoted to `balanced`) |
+| 1 | `WARM` | Die >= 82 °C, Bat >= 43 °C, Board >= 65 °C | Die < 76 °C, Bat < 41 °C, Board < 60 °C (10 s) | `<= 0.75 * max` (`3300000` kHz) | None | Unchanged (`performance` still demoted) |
+| 2 | `HOT` | Die >= 88 °C, Bat >= 45 °C, Board >= 70 °C | Die < 82 °C, Bat < 43 °C, Board < 65 °C (12 s) | `<= 0.59 * max` (`2616000` kHz) | `<= 0.76 * max` (`2172000` kHz) | Saves `balanced`, switches to `power-saver` (`apple-clpc: low-power`) |
+| 3 | `CRITICAL` | Die >= 94 °C, Bat >= 47 °C, Board >= 75 °C | Die < 86 °C, Bat < 44 °C, Board < 68 °C (15 s) | `<= 0.41 * max` (`1800000` kHz) | `<= 0.52 * max` (`1476000` kHz) | Keeps `power-saver`, rate-limited desktop alert (60 s) |
+| 4 | `EMERGENCY` | Die >= 100 °C or SMC sleep event | Die < 88 °C, Bat < 44 °C, Board < 68 °C, no SMC event (20 s) | `cpuinfo_min_freq` (`912000` kHz) | `cpuinfo_min_freq` (`900000` kHz) | Keeps `power-saver`, clean `systemctl suspend` backstop after 15 s SMC burst or 10 s die >= 108 °C |
+
+> **Note on OPP snapping:** `policy0` on M4 reports `cpuinfo_max_freq = 4464000` kHz while `scaling_available_frequencies` ends at `4104000` kHz. Ratios (`0.75`, `0.59`, `0.41`) are multiplied against `cpuinfo_max_freq` and snapped down to the highest available OPP `<= target`.
+
+## CLI Usage
+
+```bash
+aurora-thermal-guard --check-config       # Validate /etc/aurora/thermal-guard.conf
+aurora-thermal-guard --once --dry-run     # Evaluate one read-only tick and print JSON
+aurora-thermal-guard --status             # Pretty-print /run/aurora-thermal-guard/status.json
+aurora-thermal-guard --dry-run            # Run control loop without mutating sysfs/profiles
+```
+
+## Configuration
+
+Default config path: `/etc/aurora/thermal-guard.conf` (see [`thermal-guard.conf`](thermal-guard.conf) for all documented keys and defaults). Key options:
+
+- `mode`: `auto` (default), `always`, or `off`
+- `poll_interval_normal_s` (`1.0`), `poll_interval_active_s` (`0.5`)
+- `disallow_performance_on_fanless` (`true`)
+- `tier{1..4}_*`: trigger thresholds, release thresholds, hold timers, and OPP ratios
+- `emergency_suspend` (`true`), `smc_sleep_grace_s` (`15.0`), `emergency_die_suspend_c` (`108.0`), `emergency_die_suspend_s` (`10.0`)
+- `notify_enabled` (`true`), `notify_cooldown_s` (`60.0`)
+- `enable_journal_watcher` (`true`)
+
+## Installation
+
+From the repository root (as root):
+
+```bash
+sudo ./install.sh
+```
+
+Or via `make`:
+
+```bash
+sudo make install
+sudo systemctl daemon-reload
+sudo systemctl enable --now aurora-thermal-guard.service
+```
+
+## Running Tests & Building RPM
+
+```bash
+pytest -v
+make dist
+rpmbuild -bb aurora-thermal-guard.spec
+```
+
+## Stress-Test Telemetry
+
+_Placeholder: live sustained workload telemetry (idle baseline, sustained CPU+GPU load, tier transitions, peak die/battery/board temperatures, and cooldown recovery) will be recorded here after live testing on J715._
+
+## Upstream Links
+
+- Repository: _TBD (`https://github.com/tuxpepe1893/aurora-thermal-guard`)_
+- Aurora Platform Power Management: https://github.com/aurora-silicon/aurora-platform/blob/main/power/README.md
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
