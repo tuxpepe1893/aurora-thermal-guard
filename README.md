@@ -82,13 +82,28 @@ make dist
 rpmbuild -bb aurora-thermal-guard.spec
 ```
 
-## Stress-Test Telemetry
+## Stress-Test Telemetry (J715, Verified 2026-12-25)
 
-_Placeholder: live sustained workload telemetry (idle baseline, sustained CPU+GPU load, tier transitions, peak die/battery/board temperatures, and cooldown recovery) will be recorded here after live testing on J715._
+Measured live on `Apple MacBook Air (15-inch, M4, 2025)` (`apple,j715`, `apple,t8132`) running Aurora Fedora Remix 45 (`7.4.0-95.fc45.aurora.sprr.aarch64`, SELinux `Enforcing`, `aurora-thermal-guard` v0.1.0 active):
+
+| Metric | Before (`Boot -1`, no guard, `performance`) | After (10-core native C FP burn, 100 s + 50 s cooldown) |
+| --- | ---: | ---: |
+| Peak SoC die temp (sampler / transition log) | 111.0 °C | **94.0 °C** (2 s poll) / 94.8 °C (transition spike) |
+| Steady-state SoC die avg (last 20 s of burn) | 106–109 °C sustained | **67.2 °C** |
+| Peak battery / board temp | — | 38.2 °C (+0.3 °C) / 47.06 °C |
+| Max SMC `thermal_pressure_level` (`mTPL`) | — | **0** |
+| Minimum CPU cap (`policy0` / `policy1`) | Uncapped above PMP 106 °C | **1260000 / 1080000 kHz** (with `apple-clpc: low-power`) |
+| `SMC Thermal pressure initiated Sleep` events | **114** (followed by hard power-cut) | **0** |
+| SELinux AVC denials | — | **0** |
+| Outcome | Abrupt hardware power-cut | Clean step-down `CRITICAL → HOT → WARM → NORMAL`, `balanced` restored, caps released (`4464000 / 2892000 kHz`) |
+
+**Performance-mode demotion check:** Running `powerprofilesctl set performance` was automatically demoted back to `balanced` within ~3 s with a journal warning and incremented `performance_demotions`.
+
+> **Observed v0.1.0 note:** When `WARM → NORMAL` restored `balanced` during a continuous 10-core burn, two brief ~1 s spikes reached 94.0–94.8 °C (`aurora-g16` briefly logged 98.75 °C) before `aurora-thermal-guard` immediately jumped `NORMAL → CRITICAL` and snapped die temps back down to ~66–67 °C. Keeping `power-saver` latched until load drops is a natural future refinement for v0.2.0.
 
 ## Upstream Links
 
-- Repository: _TBD (`https://github.com/tuxpepe1893/aurora-thermal-guard`)_
+- Repository: https://github.com/tuxpepe1893/aurora-thermal-guard
 - Aurora Platform Power Management: https://github.com/aurora-silicon/aurora-platform/blob/main/power/README.md
 
 ## License
