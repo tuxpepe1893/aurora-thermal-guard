@@ -8,7 +8,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import threading
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -50,11 +52,28 @@ class FakeClock:
 
 
 class FakeActions:
-    def __init__(self, profile: str = "balanced", ppd_profile: str | None = None) -> None:
+    def __init__(
+        self,
+        profile: str = "balanced",
+        ppd_profile: str | None = None,
+        *,
+        fail_set_profile: bool = False,
+        fail_hold_profile: bool = False,
+        fail_cap_write: bool = False,
+    ) -> None:
+        self.underlying_profile = profile
         self.sysfs_profile = profile
         self.ppd_profile = profile if ppd_profile is None else ppd_profile
+        self.fail_set_profile = fail_set_profile
+        self.fail_hold_profile = fail_hold_profile
+        self.fail_cap_write = fail_cap_write
         self.set_profile_calls: list[str] = []
+        self.hold_calls: list[str] = []
+        self.release_hold_calls: int = 0
+        self.holding: bool = False
         self.cap_writes: list[tuple[str, int]] = []
+        self.cap_reads: list[str] = []
+        self.current_caps: dict[str, int] = {}
         self.releases: list[str] = []
         self.notifications: list[tuple[str, str]] = []
         self.suspend_calls: int = 0
@@ -67,16 +86,53 @@ class FakeActions:
 
     def set_profile(self, ppd_profile: str) -> bool:
         self.set_profile_calls.append(ppd_profile)
+        if self.fail_set_profile:
+            return False
+        self.underlying_profile = ppd_profile
         self.sysfs_profile = ppd_profile
         self.ppd_profile = ppd_profile
         return True
 
+    def is_holding_profile(self) -> bool:
+        return self.holding
+
+    def hold_profile(
+        self,
+        ppd_profile: str,
+        reason: str = "aurora-thermal-guard: thermal throttling",
+    ) -> bool:
+        if ppd_profile != "power-saver":
+            raise ValueError(f"Refusing to hold disallowed profile: {ppd_profile!r}")
+        self.hold_calls.append(ppd_profile)
+        if self.fail_hold_profile:
+            return False
+        self.holding = True
+        self.sysfs_profile = ppd_profile
+        self.ppd_profile = ppd_profile
+        return True
+
+    def release_profile_hold(self) -> bool:
+        self.release_hold_calls += 1
+        if self.holding:
+            self.holding = False
+            self.sysfs_profile = self.underlying_profile
+            self.ppd_profile = self.underlying_profile
+        return True
+
+    def read_scaling_max_freq(self, policy):
+        self.cap_reads.append(policy.name)
+        return self.current_caps.get(policy.name, policy.max_freq)
+
     def write_scaling_max_freq(self, policy, khz: int) -> bool:
         self.cap_writes.append((policy.name, khz))
+        if self.fail_cap_write:
+            return False
+        self.current_caps[policy.name] = khz
         return True
 
     def release_scaling_max_freq(self, policy) -> bool:
         self.releases.append(policy.name)
+        self.current_caps[policy.name] = policy.max_freq
         return True
 
     def notify(self, title: str, body: str) -> None:
@@ -320,67 +376,87 @@ def test_full_escalation_jump_and_hysteresis_step_down(tmp_path: Path):
     paths, policies = _m4_policies(tmp_path)
     clock = FakeClock()
     actions = FakeActions(profile="balanced")
+    cfg = atg.Config(power_budget_status_file="")
     guard = atg.ThermalGuard(
-        atg.Config(), paths=paths, actions=actions, clock=clock, policies=policies
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
     )
 
     # Normal: never writes scaling_max_freq!
-    s = guard.step(sensors=atg.SensorReading(55.0, 35.0, 42.0))
+    s = guard.step(sensors=atg.SensorReading(55.0, 35.0, 42.0), cpu_busy_pct=20.0)
     assert s["tier"] == atg.TIER_NORMAL
     assert actions.cap_writes == []
     assert actions.set_profile_calls == []
+    assert actions.hold_calls == []
 
-    # Immediate jump NORMAL -> CRITICAL
-    s = guard.step(sensors=atg.SensorReading(95.0, 38.0, 50.0))
+    # Immediate jump NORMAL -> CRITICAL (bypasses entry debounce)
+    s = guard.step(sensors=atg.SensorReading(95.0, 38.0, 50.0), cpu_busy_pct=90.0)
     assert s["tier"] == atg.TIER_CRITICAL
-    assert guard.saved_profile == "balanced"
+    assert guard.saved_profile is None  # HoldProfile mode never uses saved_profile
+    assert actions.holding is True
+    assert s["profile_hold_active"] is True
     assert actions.sysfs_profile == "power-saver"
+    assert actions.set_profile_calls == []
     assert ("policy0", 1800000) in actions.cap_writes
     assert ("policy1", 1476000) in actions.cap_writes
     assert len(actions.notifications) == 1
 
     # Notification is rate-limited within 60s
     clock.advance(10.0)
-    guard.step(sensors=atg.SensorReading(95.0, 38.0, 50.0))
+    guard.step(sensors=atg.SensorReading(95.0, 38.0, 50.0), cpu_busy_pct=90.0)
     assert len(actions.notifications) == 1
 
     # Cool sensors below Tier 3 release (<86/<44/<68) and verify hold timer (15s)
     cool = atg.SensorReading(50.0, 35.0, 40.0)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_CRITICAL
     clock.advance(14.9)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_CRITICAL
     clock.advance(0.2)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_HOT
 
     # Hold resets on step down -> needs 12s to go HOT -> WARM
-    guard.step(sensors=cool)  # starts HOT hold timer
+    guard.step(sensors=cool, cpu_busy_pct=20.0)  # starts HOT hold timer
     clock.advance(11.0)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_HOT
     clock.advance(1.1)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_WARM
-    # E-core cap released when stepping HOT -> WARM
+    # E-core cap released when stepping HOT -> WARM, but power-saver hold stays active
     assert "policy1" in actions.releases
+    assert actions.holding is True
 
     # Needs 10s to go WARM -> NORMAL
-    guard.step(sensors=cool)  # starts WARM hold timer
+    guard.step(sensors=cool, cpu_busy_pct=20.0)  # starts WARM hold timer
     clock.advance(9.0)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_WARM
     clock.advance(1.1)
-    guard.step(sensors=cool)
+    s = guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert guard.tier == atg.TIER_NORMAL
     assert "policy0" in actions.releases
+    # power-saver hold remains latched during profile_restore_cooldown_s (30s)
+    assert actions.holding is True
+    assert s["profile_restore_pending"] is True
+
+    clock.advance(29.9)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
+    assert actions.holding is True
+
+    clock.advance(0.2)
+    s = guard.step(sensors=cool, cpu_busy_pct=20.0)
+    assert actions.holding is False
+    assert s["profile_hold_active"] is False
+    assert s["profile_restore_pending"] is False
+    # Releasing hold restored underlying balanced without calling set_profile('balanced')
     assert actions.sysfs_profile == "balanced"
-    assert guard.saved_profile is None
+    assert actions.set_profile_calls == []
 
     # Once back in NORMAL, stops writing scaling_max_freq
     writes_before = len(actions.cap_writes)
-    guard.step(sensors=cool)
+    guard.step(sensors=cool, cpu_busy_pct=20.0)
     assert len(actions.cap_writes) == writes_before
 
 
@@ -389,7 +465,11 @@ def test_battery_and_board_soak_triggers(tmp_path: Path):
     clock = FakeClock()
     actions = FakeActions()
     guard = atg.ThermalGuard(
-        atg.Config(), paths=paths, actions=actions, clock=clock, policies=policies
+        atg.Config(tier1_enter_debounce_s=0.0, tier2_enter_debounce_s=0.0),
+        paths=paths,
+        actions=actions,
+        clock=clock,
+        policies=policies,
     )
 
     guard.step(sensors=atg.SensorReading(50.0, 43.2, 40.0))
@@ -407,7 +487,11 @@ def test_performance_profile_demotion_never_restored(tmp_path: Path):
     clock = FakeClock()
     actions = FakeActions(profile="performance")
     guard = atg.ThermalGuard(
-        atg.Config(), paths=paths, actions=actions, clock=clock, policies=policies
+        atg.Config(tier2_enter_debounce_s=0.0),
+        paths=paths,
+        actions=actions,
+        clock=clock,
+        policies=policies,
     )
 
     # Demoted immediately in NORMAL
@@ -416,18 +500,363 @@ def test_performance_profile_demotion_never_restored(tmp_path: Path):
     assert s["performance_demotions"] == 1
     assert "performance" not in actions.set_profile_calls
 
-    # Escalate to HOT while user tries setting performance again
+    # Escalate to HOT while user tries setting performance again: demote FIRST, then hold
     actions.sysfs_profile = "performance"
     actions.ppd_profile = "performance"
+    actions.underlying_profile = "performance"
     s = guard.step(sensors=atg.SensorReading(90.0, 38.0, 45.0))
     assert s["tier"] == atg.TIER_HOT
     assert s["performance_demotions"] == 2
-    assert guard.saved_profile == "balanced"
+    assert actions.set_profile_calls == ["balanced", "balanced"]
+    assert actions.holding is True
+    assert actions.underlying_profile == "balanced"
     assert actions.sysfs_profile == "power-saver"
     assert "performance" not in actions.set_profile_calls
 
 
-def test_reasserts_caps_against_aurora_power_budget(tmp_path: Path):
+def test_edge_triggered_cap_writes_and_readback_verification(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    clock = FakeClock()
+    actions = FakeActions()
+    cfg = atg.Config(
+        tier1_enter_debounce_s=0.0,
+        tier2_enter_debounce_s=0.0,
+        cap_verify_interval_s=5.0,
+    )
+    guard = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+
+    # Enter WARM: writes policy0 once.
+    guard.step(sensors=atg.SensorReading(84.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_WARM
+    assert actions.cap_writes == [("policy0", 3300000)]
+
+    # 20 steady ticks over 4.0s (< cap_verify_interval_s): zero extra writes or reads.
+    for _ in range(20):
+        clock.advance(0.2)
+        guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert actions.cap_writes == [("policy0", 3300000)]
+    assert actions.cap_reads == []
+
+    # Lower cap set by kernel or aurora-power-budget: read-back at 5.0s does NOT lift it.
+    actions.current_caps["policy0"] = 2500000
+    clock.advance(1.1)
+    guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert actions.cap_reads == ["policy0"]
+    assert actions.cap_writes == [("policy0", 3300000)]
+
+    # Equal cap: still no write.
+    actions.current_caps["policy0"] = 3300000
+    clock.advance(5.0)
+    guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert actions.cap_reads == ["policy0", "policy0"]
+    assert actions.cap_writes == [("policy0", 3300000)]
+
+    # Upward drift (cur > target): re-writes after cap_verify_interval_s!
+    actions.current_caps["policy0"] = 4464000
+    clock.advance(5.0)
+    s = guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert actions.cap_reads == ["policy0", "policy0", "policy0"]
+    assert actions.cap_writes == [("policy0", 3300000), ("policy0", 3300000)]
+    assert s["sysfs_writes"] == 2
+
+    # Same zero-redundancy behavior in HOT.
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_HOT
+    writes_after_hot = len(actions.cap_writes)
+    for _ in range(20):
+        clock.advance(0.2)
+        guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0))
+    assert len(actions.cap_writes) == writes_after_hot
+
+
+def test_cap_write_failure_does_not_record_active_cap(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    clock = FakeClock()
+    actions = FakeActions(fail_cap_write=True)
+    guard = atg.ThermalGuard(
+        atg.Config(tier1_enter_debounce_s=0.0),
+        paths=paths,
+        actions=actions,
+        clock=clock,
+        policies=policies,
+    )
+
+    s = guard.step(sensors=atg.SensorReading(84.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_WARM
+    assert guard.active_caps == {}
+    assert s["active_caps_khz"] == {}
+    assert s["sysfs_writes"] == 0
+
+    # Once write succeeds, cap is recorded and counter incremented.
+    actions.fail_cap_write = False
+    clock.advance(0.5)
+    s = guard.step(sensors=atg.SensorReading(84.0, 35.0, 40.0))
+    assert guard.active_caps == {"policy0": 3300000}
+    assert s["sysfs_writes"] == 1
+
+
+def test_set_profile_never_writes_apple_clpc_directly(tmp_path: Path, monkeypatch):
+    paths = _make_fake_sysfs(tmp_path)
+    prof_file = paths.platform_profile_dir / "platform-profile-0" / "profile"
+    assert prof_file.read_text(encoding="utf-8").strip() == "balanced"
+
+    # Case 1: powerprofilesctl missing
+    sa = atg.SystemActions(paths, dry_run=False)
+    sa._ppd_bin = None
+    assert sa.set_profile("power-saver") is False
+    assert prof_file.read_text(encoding="utf-8").strip() == "balanced"
+
+    # Case 2: powerprofilesctl fails with non-zero rc
+    sa._ppd_bin = "/usr/bin/powerprofilesctl"
+
+    def fake_run(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 1, "", "dbus error")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert sa.set_profile("power-saver") is False
+    assert prof_file.read_text(encoding="utf-8").strip() == "balanced"
+
+
+def test_set_mode_failure_retry_cooldown_and_manual_override_safety(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    clock = FakeClock()
+    actions = FakeActions(profile="balanced", fail_set_profile=True)
+    cfg = atg.Config(
+        profile_method="set",
+        tier2_enter_debounce_s=0.0,
+        profile_retry_cooldown_s=5.0,
+        profile_restore_cooldown_s=0.0,
+    )
+    guard = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+
+    # First attempt fails: saved_profile stays None!
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=80.0)
+    assert guard.tier == atg.TIER_HOT
+    assert guard.saved_profile is None
+    assert actions.set_profile_calls == ["power-saver"]
+
+    # Within retry cooldown (5s): no retry spam.
+    clock.advance(4.0)
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=80.0)
+    assert actions.set_profile_calls == ["power-saver"]
+
+    # After cooldown expires and succeeds: saved_profile becomes "balanced".
+    actions.fail_set_profile = False
+    clock.advance(1.5)
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=80.0)
+    assert actions.set_profile_calls == ["power-saver", "power-saver"]
+    assert guard.saved_profile == "balanced"
+    assert actions.sysfs_profile == "power-saver"
+
+    # Step down HOT -> WARM, then user manually switches back to balanced -> clears saved_profile!
+    cool = atg.SensorReading(50.0, 35.0, 40.0)
+    guard.step(sensors=cool, cpu_busy_pct=10.0)
+    clock.advance(12.5)
+    guard.step(sensors=cool, cpu_busy_pct=10.0)
+    assert guard.tier == atg.TIER_WARM
+    assert guard.saved_profile == "balanced"
+
+    actions.sysfs_profile = "balanced"
+    actions.ppd_profile = "balanced"
+    actions.underlying_profile = "balanced"
+    guard.step(
+        sensors=cool,
+        force_ppd=True,
+        cpu_busy_pct=10.0,
+    )
+    assert guard.saved_profile is None
+    # Cleanup must NOT call set_profile('balanced') because saved_profile was cleared.
+    calls_before_cleanup = len(actions.set_profile_calls)
+    guard.cleanup()
+    assert len(actions.set_profile_calls) == calls_before_cleanup
+
+
+def test_hold_profile_stale_reacquire_battery_preservation_and_perf_guard(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    clock = FakeClock()
+    actions = FakeActions(profile="balanced")
+    cfg = atg.Config(
+        profile_method="hold",
+        tier2_enter_debounce_s=0.0,
+        profile_retry_cooldown_s=5.0,
+        profile_restore_cooldown_s=10.0,
+        power_budget_status_file="",
+    )
+    guard = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+
+    # Acquire hold on HOT.
+    s = guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=80.0)
+    assert actions.hold_calls == ["power-saver"]
+    assert actions.holding is True
+    assert s["profile_hold_active"] is True
+
+    # Simulate battery-profile.py calling `powerprofilesctl set balanced` externally
+    # (PPD releases hold silently while launch proc stays alive -> stale hold).
+    actions.sysfs_profile = "balanced"
+    actions.ppd_profile = "balanced"
+    actions.underlying_profile = "balanced"
+    guard.step(
+        sensors=atg.SensorReading(90.0, 35.0, 40.0),
+        force_ppd=True,
+        cpu_busy_pct=80.0,
+    )
+    assert actions.release_hold_calls == 1
+    assert actions.hold_calls == ["power-saver", "power-saver"]
+    assert actions.holding is True
+    assert actions.sysfs_profile == "power-saver"
+
+    # Simulate battery unplug changing underlying profile to power-saver before release.
+    actions.underlying_profile = "power-saver"
+    cool = atg.SensorReading(50.0, 35.0, 40.0)
+    guard.step(sensors=cool, cpu_busy_pct=10.0)  # start HOT hold
+    clock.advance(12.5)
+    guard.step(sensors=cool, cpu_busy_pct=10.0)  # HOT -> WARM
+    assert guard.tier == atg.TIER_WARM
+    assert actions.holding is True
+
+    guard.step(sensors=cool, cpu_busy_pct=10.0)  # start WARM hold
+    clock.advance(10.5)
+    guard.step(sensors=cool, cpu_busy_pct=10.0)  # WARM -> NORMAL (latched)
+    assert guard.tier == atg.TIER_NORMAL
+    assert actions.holding is True
+
+    clock.advance(10.5)
+    guard.step(sensors=cool, cpu_busy_pct=10.0)  # release hold after cooldown
+    assert actions.holding is False
+    assert actions.set_profile_calls == []  # NEVER calls set balanced!
+    assert actions.sysfs_profile == "power-saver"  # preserves battery power-saver!
+
+    # If performance demotion fails, do NOT hold power-saver on top of performance.
+    actions.sysfs_profile = "performance"
+    actions.ppd_profile = "performance"
+    actions.underlying_profile = "performance"
+    actions.fail_set_profile = True
+    holds_before = len(actions.hold_calls)
+    guard.step(
+        sensors=atg.SensorReading(90.0, 35.0, 40.0),
+        force_ppd=True,
+        cpu_busy_pct=80.0,
+    )
+    assert len(actions.hold_calls) == holds_before
+
+
+def test_system_actions_hold_and_release_subprocess(tmp_path: Path, monkeypatch):
+    paths = _make_fake_sysfs(tmp_path)
+    sa = atg.SystemActions(paths, dry_run=False)
+    sa._ppd_bin = "/usr/bin/powerprofilesctl"
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 424242
+            self.returncode = None
+            self.stderr = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+    spawned_cmds: list[list[str]] = []
+    killed: list[tuple[int, int]] = []
+    fake_proc = FakeProc()
+
+    def fake_popen(cmd, **kwargs):
+        spawned_cmds.append(list(cmd))
+        return fake_proc
+
+    def fake_killpg(pid, sig):
+        killed.append((pid, sig))
+        fake_proc.returncode = -sig
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    monkeypatch.setattr(atg.time, "sleep", lambda _s: None)
+
+    assert sa.hold_profile("power-saver") is True
+    assert sa.is_holding_profile() is True
+    assert spawned_cmds[0][:3] == ["/usr/bin/powerprofilesctl", "launch", "-p"]
+    assert "power-saver" in spawned_cmds[0]
+    assert "aurora-thermal-guard" in spawned_cmds[0]
+    assert spawned_cmds[0][-1] == "infinity"
+
+    assert sa.release_profile_hold() is True
+    assert sa.is_holding_profile() is False
+    assert len(killed) == 1
+    assert killed[0][0] == 424242
+
+
+def test_cooperative_release_with_power_budget(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    pb_file = tmp_path / "pb_status.json"
+    cfg = atg.Config(
+        tier1_enter_debounce_s=0.0,
+        tier2_enter_debounce_s=0.0,
+        power_budget_status_file=str(pb_file),
+    )
+    clock = FakeClock()
+    actions = FakeActions()
+    guard = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+
+    # Both capping=True caps_khz and gpu_headroom capping -> picks min per policy.
+    pb_file.write_text(
+        json.dumps({
+            "capping": True,
+            "caps_khz": {"policy0": 3624000, "policy1": 2496000},
+            "gpu_headroom": {
+                "state": "capping",
+                "caps_khz": {"policy0": 3468000, "policy1": 2808000},
+            },
+        }),
+        encoding="utf-8",
+    )
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=80.0)
+    assert guard.tier == atg.TIER_HOT
+    actions.cap_writes.clear()
+    actions.releases.clear()
+
+    guard.cleanup()
+    assert ("policy0", 3468000) in actions.cap_writes
+    assert ("policy1", 2496000) in actions.cap_writes
+    assert actions.releases == []
+
+    # Missing / malformed JSON falls back to release_scaling_max_freq.
+    pb_file.write_text("{not valid json", encoding="utf-8")
+    guard2 = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+    actions.cap_writes.clear()
+    actions.releases.clear()
+    guard2.step(sensors=atg.SensorReading(84.0, 35.0, 40.0), cpu_busy_pct=20.0)
+    guard2.cleanup()
+    assert actions.releases == ["policy0"]
+
+    pb_file.unlink()
+    guard3 = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+    actions.releases.clear()
+    guard3.step(sensors=atg.SensorReading(84.0, 35.0, 40.0), cpu_busy_pct=20.0)
+    guard3.cleanup()
+    assert actions.releases == ["policy0"]
+
+
+def test_entry_debounce_and_direct_hot_or_critical_bypass(tmp_path: Path):
     paths, policies = _m4_policies(tmp_path)
     clock = FakeClock()
     actions = FakeActions()
@@ -435,14 +864,188 @@ def test_reasserts_caps_against_aurora_power_budget(tmp_path: Path):
         atg.Config(), paths=paths, actions=actions, clock=clock, policies=policies
     )
 
-    guard.step(sensors=atg.SensorReading(84.0, 35.0, 40.0))
-    assert guard.tier == atg.TIER_WARM
-    assert actions.cap_writes == [("policy0", 3300000)]
+    # 1-tick 83C spike is ignored.
+    guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_NORMAL
+    clock.advance(0.5)
+    guard.step(sensors=atg.SensorReading(70.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_NORMAL
 
-    # Next tick re-asserts cap even if another daemon raised scaling_max_freq.
+    # Sustained 83C for 2.0s enters WARM.
     clock.advance(0.5)
     guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
-    assert actions.cap_writes == [("policy0", 3300000), ("policy0", 3300000)]
+    assert guard.tier == atg.TIER_NORMAL
+    clock.advance(1.9)
+    guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_NORMAL
+    clock.advance(0.1)
+    guard.step(sensors=atg.SensorReading(83.0, 35.0, 40.0))
+    assert guard.tier == atg.TIER_WARM
+
+    # Reset via new guard: 90C for 1.0s enters HOT directly before WARM's 2.0s expires.
+    clock2 = FakeClock()
+    actions2 = FakeActions()
+    guard2 = atg.ThermalGuard(
+        atg.Config(), paths=paths, actions=actions2, clock=clock2, policies=policies
+    )
+    guard2.step(sensors=atg.SensorReading(90.0, 35.0, 40.0))
+    assert guard2.tier == atg.TIER_NORMAL
+    clock2.advance(0.9)
+    guard2.step(sensors=atg.SensorReading(90.0, 35.0, 40.0))
+    assert guard2.tier == atg.TIER_NORMAL
+    clock2.advance(0.1)
+    guard2.step(sensors=atg.SensorReading(90.0, 35.0, 40.0))
+    assert guard2.tier == atg.TIER_HOT
+
+    # CRITICAL bypasses debounce immediately.
+    clock3 = FakeClock()
+    actions3 = FakeActions()
+    guard3 = atg.ThermalGuard(
+        atg.Config(), paths=paths, actions=actions3, clock=clock3, policies=policies
+    )
+    guard3.step(sensors=atg.SensorReading(95.0, 35.0, 40.0))
+    assert guard3.tier == atg.TIER_CRITICAL
+
+    # SMC event bypasses debounce immediately -> EMERGENCY.
+    clock4 = FakeClock()
+    actions4 = FakeActions()
+    guard4 = atg.ThermalGuard(
+        atg.Config(), paths=paths, actions=actions4, clock=clock4, policies=policies
+    )
+    guard4.record_smc_event()
+    guard4.step(sensors=atg.SensorReading(60.0, 35.0, 40.0))
+    assert guard4.tier == atg.TIER_EMERGENCY
+
+
+def test_boot_minus_2_rebound_scenario(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    clock = FakeClock()
+    actions = FakeActions(profile="balanced")
+    cfg = atg.Config(power_budget_status_file="")
+    guard = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+
+    # Escalate to HOT (1.0s debounce).
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=95.0)
+    clock.advance(1.1)
+    guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=95.0)
+    assert guard.tier == atg.TIER_HOT
+    assert actions.holding is True
+
+    # Cool down to 66.5C while CPU is still saturated at 95%: HOT -> WARM allowed,
+    # then WARM -> NORMAL is BLOCKED while power-saver stays latched!
+    cool = atg.SensorReading(66.5, 36.0, 45.0)
+    guard.step(sensors=cool, cpu_busy_pct=95.0)  # start HOT hold
+    clock.advance(12.5)
+    guard.step(sensors=cool, cpu_busy_pct=95.0)  # HOT -> WARM
+    assert guard.tier == atg.TIER_WARM
+    assert actions.holding is True
+
+    guard.step(sensors=cool, cpu_busy_pct=95.0)  # start WARM hold
+    clock.advance(15.0)
+    guard.step(sensors=cool, cpu_busy_pct=95.0)  # still busy -> stays in WARM!
+    assert guard.tier == atg.TIER_WARM
+    assert actions.holding is True
+    assert "policy0" in guard.active_caps
+
+    # Dropping load to 15.0% releases caps and latches power-saver for cooldown (30s).
+    s = guard.step(sensors=cool, cpu_busy_pct=15.0)
+    assert guard.tier == atg.TIER_NORMAL
+    assert guard.active_caps == {}
+    assert actions.holding is True
+    assert s["profile_restore_pending"] is True
+
+    # Rebound spike within rebound_bypass_s (15s) re-enters WARM immediately (0s debounce)
+    # and cancels pending profile restore!
+    clock.advance(5.0)
+    s = guard.step(sensors=atg.SensorReading(84.0, 36.0, 45.0), cpu_busy_pct=90.0)
+    assert guard.tier == atg.TIER_WARM
+    assert actions.holding is True
+    assert s["profile_restore_pending"] is False
+
+
+def test_status_throttling_telemetry_and_cpu_busy_sampler(tmp_path: Path):
+    paths, policies = _m4_policies(tmp_path)
+    proc_stat = tmp_path / "proc_stat"
+    proc_stat.write_text("cpu  100 0 100 800 0 0 0 0 0 0\n", encoding="utf-8")
+    paths.proc_stat = proc_stat
+
+    status_file = tmp_path / "run" / "status.json"
+    clock = FakeClock()
+    actions = FakeActions()
+    cfg = atg.Config(
+        status_file=str(status_file),
+        status_write_interval_s=5.0,
+        poll_interval_normal_s=1.0,
+        enable_journal_watcher=False,
+        power_budget_status_file="",
+        mode="always",
+    )
+    guard = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+
+    # First sample seeds baseline -> None; second sample computes busy %.
+    s1 = guard.step(sensors=atg.SensorReading(50.0, 35.0, 40.0))
+    assert s1["cpu_busy_pct"] is None
+    proc_stat.write_text("cpu  160 0 120 820 0 0 0 0 0 0\n", encoding="utf-8")
+    # delta: user+60, sys+20, idle+20 -> total=100, busy=80.0%
+    s2 = guard.step(sensors=atg.SensorReading(50.0, 35.0, 40.0))
+    assert s2["cpu_busy_pct"] == 80.0
+
+    # Verify throttling in run(): 4 steady ticks inside 5s write only initial + shutdown.
+    stop_event = threading.Event()
+    ticks = 0
+    orig_step = guard.step
+
+    def counting_step(*args, **kwargs):
+        nonlocal ticks
+        ticks += 1
+        clock.advance(1.0)
+        res = orig_step(sensors=atg.SensorReading(50.0, 35.0, 40.0), cpu_busy_pct=20.0)
+        if ticks >= 4:
+            stop_event.set()
+        return res
+
+    guard.step = counting_step  # type: ignore[method-assign]
+    guard.run(stop_event)
+    final_status = json.loads(status_file.read_text(encoding="utf-8"))
+    assert ticks == 4
+    # 1st tick + final shutdown write = 2 (middle 3 ticks throttled!)
+    assert final_status["status_writes"] == 2
+    assert "sysfs_writes" in final_status
+    assert "profile_writes" in final_status
+    assert "cpu_busy_pct" in final_status
+    assert "profile_method" in final_status
+    assert "profile_hold_active" in final_status
+    assert "profile_restore_pending" in final_status
+    assert "last_tier_transition_ts" in final_status
+
+
+def test_enodata_channel_caching(tmp_path: Path, monkeypatch):
+    paths = _make_fake_sysfs(tmp_path)
+    pmp_dead = paths.hwmon_dir / "hwmon1" / "temp5_input"
+    orig_read_text = Path.read_text
+    dead_reads = 0
+
+    def fake_read_text(self: Path, *args, **kwargs):
+        nonlocal dead_reads
+        if self == pmp_dead:
+            dead_reads += 1
+            raise OSError(errno.ENODATA, "No data available")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    cache: set[Path] = set()
+    r1 = atg.read_sensors(paths, unavailable_paths=cache)
+    assert dead_reads == 1
+    assert pmp_dead in cache
+    assert any("Tp000m" in e for e in r1.errors)
+
+    r2 = atg.read_sensors(paths, unavailable_paths=cache)
+    assert dead_reads == 1  # Not even re-read!
+    assert not any("Tp000m" in e for e in r2.errors)
 
 
 def test_smc_sleep_watcher_and_emergency_suspend_grace(tmp_path: Path):
@@ -518,16 +1121,22 @@ def test_shutdown_and_einval_cap_release_fallback(tmp_path: Path, monkeypatch):
     assert sa.release_scaling_max_freq(p0) is True
     assert written == [str(atg.MAX_FREQ_RELEASE_KHZ), str(p0.max_freq)]
 
-    # Verify ThermalGuard.cleanup releases active caps & restores balanced profile
+    # Verify ThermalGuard.cleanup releases active caps & releases hold (restoring balanced)
     clock = FakeClock()
     actions = FakeActions(profile="balanced")
     guard = atg.ThermalGuard(
-        atg.Config(), paths=paths, actions=actions, clock=clock, policies=policies
+        atg.Config(tier2_enter_debounce_s=0.0, power_budget_status_file=""),
+        paths=paths,
+        actions=actions,
+        clock=clock,
+        policies=policies,
     )
     guard.step(sensors=atg.SensorReading(90.0, 35.0, 40.0))
     assert guard.tier == atg.TIER_HOT
+    assert actions.holding is True
     guard.cleanup()
     assert set(actions.releases) == {"policy0", "policy1"}
+    assert actions.holding is False
     assert actions.sysfs_profile == "balanced"
 
 
@@ -537,11 +1146,31 @@ def test_config_parser_and_validation(tmp_path: Path):
     # Repo default config parses cleanly
     cfg = atg.load_config(PROJECT_ROOT / "thermal-guard.conf")
     assert cfg.mode == "auto"
+    assert cfg.profile_method == "hold"
+    assert cfg.tier1_enter_debounce_s == 2.0
+    assert cfg.tier2_enter_debounce_s == 1.0
+    assert cfg.cap_verify_interval_s == 5.0
+    assert cfg.profile_retry_cooldown_s == 5.0
+    assert cfg.release_max_cpu_busy_pct == 65.0
+    assert cfg.profile_restore_cooldown_s == 30.0
+    assert cfg.rebound_bypass_s == 15.0
+    assert cfg.status_write_interval_s == 5.0
+    assert cfg.power_budget_status_file == "/run/aurora-power-budget/status.json"
 
     custom = tmp_path / "custom.conf"
     custom.write_text(
         "[general]\n"
         "mode = always # inline comment\n"
+        "profile_method = set\n"
+        "tier1_enter_debounce_s = 0\n"
+        "tier2_enter_debounce_s = 0.5\n"
+        "cap_verify_interval_s = 3.0\n"
+        "profile_retry_cooldown_s = 4.0\n"
+        "release_max_cpu_busy_pct = 50.0\n"
+        "profile_restore_cooldown_s = 20.0\n"
+        "rebound_bypass_s = 10.0\n"
+        "status_write_interval_s = 2.0\n"
+        "power_budget_status_file = \n"
         "tier1_die_c = 80\n"
         "tier1_release_die_c = 74\n"
         "emergency_suspend = false\n",
@@ -549,6 +1178,9 @@ def test_config_parser_and_validation(tmp_path: Path):
     )
     cfg2 = atg.load_config(custom)
     assert cfg2.mode == "always"
+    assert cfg2.profile_method == "set"
+    assert cfg2.tier1_enter_debounce_s == 0.0
+    assert cfg2.power_budget_status_file == ""
     assert cfg2.tier1_die_c == 80.0
     assert cfg2.emergency_suspend is False
 
@@ -561,6 +1193,24 @@ def test_config_parser_and_validation(tmp_path: Path):
     bad_order.write_text("tier1_release_die_c = 90\n", encoding="utf-8")
     with pytest.raises(atg.ConfigError):
         atg.load_config(bad_order)
+
+    for invalid_line in (
+        "profile_method = invalid\n",
+        "tier1_enter_debounce_s = -1\n",
+        "tier2_enter_debounce_s = -0.1\n",
+        "cap_verify_interval_s = 0\n",
+        "profile_retry_cooldown_s = 0\n",
+        "release_max_cpu_busy_pct = 0\n",
+        "release_max_cpu_busy_pct = 101\n",
+        "profile_restore_cooldown_s = -1\n",
+        "rebound_bypass_s = -5\n",
+        "status_write_interval_s = 0\n",
+        "power_budget_status_file = relative/path.json\n",
+    ):
+        bf = tmp_path / "bad_v2.conf"
+        bf.write_text(invalid_line, encoding="utf-8")
+        with pytest.raises(atg.ConfigError):
+            atg.load_config(bf)
 
 
 def test_atomic_status_and_cli_flags(tmp_path: Path, capsys):

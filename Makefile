@@ -1,6 +1,6 @@
 PREFIX ?= /usr
 DESTDIR ?=
-VERSION := 0.1.0
+VERSION := 0.2.0
 PKGNAME := aurora-thermal-guard
 
 LIBEXECDIR := $(PREFIX)/libexec/aurora
@@ -33,10 +33,14 @@ test:
 	pytest -v
 
 dist:
+	tmp=$$(mktemp --suffix=.tar.gz); \
+	trap 'rm -f "$$tmp"' EXIT; \
 	tar --transform 's,^\.,$(PKGNAME)-$(VERSION),' \
 		--exclude='./.git' \
 		--exclude='./__pycache__' \
 		--exclude='./tests/__pycache__' \
 		--exclude='./.pytest_cache' \
 		--exclude='./$(PKGNAME)-$(VERSION).tar.gz' \
-		-czf $(PKGNAME)-$(VERSION).tar.gz .
+		-czf "$$tmp" . && \
+	mv -f "$$tmp" $(PKGNAME)-$(VERSION).tar.gz && \
+	trap - EXIT

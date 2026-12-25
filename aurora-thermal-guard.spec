@@ -1,5 +1,5 @@
 Name:           aurora-thermal-guard
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Active thermal protection daemon for fanless Apple Silicon Macs
 License:        MIT
@@ -56,6 +56,13 @@ install -D -p -m 0644 90-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/9
 %{_presetdir}/90-aurora-thermal-guard.preset
 
 %changelog
+* Fri Dec 25 2026 tuxpepe1893 <tuxpepe1893@users.noreply.github.com> - 0.2.0-1
+- Use PPD native HoldProfile by default (zero direct apple-clpc writes), handle
+  stale holds and performance demotion, edge-triggered scaling_max_freq writes
+  with read-back verification and cooperative aurora-power-budget release,
+  entry debounce, load-aware step-down with latched power-saver cooldown,
+  rebound bypass, ENODATA sensor caching, and throttled status.json telemetry.
+
 * Fri Dec 25 2026 tuxpepe1893 <tuxpepe1893@users.noreply.github.com> - 0.1.0-1
 - Initial release with 5-tier thermal state machine, fanless Mac auto-detection,
   performance profile guard, SMC sleep watcher, and aurora-power-budget cooperation.

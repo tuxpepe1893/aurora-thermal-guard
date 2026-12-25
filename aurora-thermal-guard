@@ -27,9 +27,10 @@ import threading
 import time
 from typing import Callable, Optional
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_CONFIG_PATH = "/etc/aurora/thermal-guard.conf"
 DEFAULT_STATUS_PATH = "/run/aurora-thermal-guard/status.json"
+DEFAULT_POWER_BUDGET_STATUS_PATH = "/run/aurora-power-budget/status.json"
 MAX_FREQ_RELEASE_KHZ = 2147483647
 
 TIER_NORMAL = 0
@@ -47,6 +48,8 @@ TIER_NAMES = {
 }
 
 VALID_MODES = ("auto", "always", "off")
+VALID_PROFILE_METHODS = ("hold", "set")
+_UNSET = object()
 
 BOARD_SENSOR_LABELS = frozenset({
     "Charge Regulator Temp",
@@ -63,11 +66,6 @@ SMC_SLEEP_RE = re.compile(
 
 KERNEL_TO_PPD_PROFILE = {
     "low-power": "power-saver",
-    "balanced": "balanced",
-    "performance": "performance",
-}
-PPD_TO_KERNEL_PROFILE = {
-    "power-saver": "low-power",
     "balanced": "balanced",
     "performance": "performance",
 }
@@ -95,6 +93,7 @@ class SystemPaths:
     platform_profile_dir: Path = Path("/sys/class/platform-profile")
     power_supply_dir: Path = Path("/sys/class/power_supply")
     run_user_dir: Path = Path("/run/user")
+    proc_stat: Path = Path("/proc/stat")
 
 
 @dataclass
@@ -106,7 +105,15 @@ class Config:
     poll_interval_active_s: float = 0.5
     disallow_performance_on_fanless: bool = True
     profile_check_interval_s: float = 5.0
+    profile_method: str = "hold"
+    profile_retry_cooldown_s: float = 5.0
+    profile_restore_cooldown_s: float = 30.0
+    release_max_cpu_busy_pct: float = 65.0
+    rebound_bypass_s: float = 15.0
+    cap_verify_interval_s: float = 5.0
+    status_write_interval_s: float = 5.0
     status_file: str = DEFAULT_STATUS_PATH
+    power_budget_status_file: str = DEFAULT_POWER_BUDGET_STATUS_PATH
 
     tier1_die_c: float = 82.0
     tier1_battery_c: float = 43.0
@@ -114,6 +121,7 @@ class Config:
     tier1_release_die_c: float = 76.0
     tier1_release_battery_c: float = 41.0
     tier1_release_board_c: float = 60.0
+    tier1_enter_debounce_s: float = 2.0
     tier1_hold_s: float = 10.0
     tier1_p_ratio: float = 0.75
 
@@ -123,6 +131,7 @@ class Config:
     tier2_release_die_c: float = 82.0
     tier2_release_battery_c: float = 43.0
     tier2_release_board_c: float = 65.0
+    tier2_enter_debounce_s: float = 1.0
     tier2_hold_s: float = 12.0
     tier2_p_ratio: float = 0.59
     tier2_e_ratio: float = 0.76
@@ -181,10 +190,18 @@ def validate_config(cfg: Config) -> None:
     if cfg.mode not in VALID_MODES:
         raise ConfigError(f"mode must be one of {VALID_MODES}, got {cfg.mode!r}")
 
+    if cfg.profile_method not in VALID_PROFILE_METHODS:
+        raise ConfigError(
+            f"profile_method must be one of {VALID_PROFILE_METHODS}, got {cfg.profile_method!r}"
+        )
+
     for key in (
         "poll_interval_normal_s",
         "poll_interval_active_s",
         "profile_check_interval_s",
+        "profile_retry_cooldown_s",
+        "cap_verify_interval_s",
+        "status_write_interval_s",
         "tier1_hold_s",
         "tier2_hold_s",
         "tier3_hold_s",
@@ -197,6 +214,21 @@ def validate_config(cfg: Config) -> None:
         val = getattr(cfg, key)
         if val <= 0:
             raise ConfigError(f"{key} must be > 0, got {val}")
+
+    for key in (
+        "tier1_enter_debounce_s",
+        "tier2_enter_debounce_s",
+        "profile_restore_cooldown_s",
+        "rebound_bypass_s",
+    ):
+        val = getattr(cfg, key)
+        if val < 0:
+            raise ConfigError(f"{key} must be >= 0, got {val}")
+
+    if not (0.0 < cfg.release_max_cpu_busy_pct <= 100.0):
+        raise ConfigError(
+            f"release_max_cpu_busy_pct must be in (0, 100], got {cfg.release_max_cpu_busy_pct}"
+        )
 
     for key in (
         "tier1_p_ratio",
@@ -212,6 +244,11 @@ def validate_config(cfg: Config) -> None:
     if not cfg.status_file or not cfg.status_file.startswith("/"):
         raise ConfigError(
             f"status_file must be an absolute path, got {cfg.status_file!r}"
+        )
+
+    if cfg.power_budget_status_file and not cfg.power_budget_status_file.startswith("/"):
+        raise ConfigError(
+            f"power_budget_status_file must be empty or an absolute path, got {cfg.power_budget_status_file!r}"
         )
 
     pairs = [
@@ -420,11 +457,24 @@ class SensorReading:
     errors: list[str] = field(default_factory=list)
 
 
-def _read_temp_c(path: Path, label: str, errors: list[str]) -> Optional[float]:
+def _read_temp_c(
+    path: Path,
+    label: str,
+    errors: list[str],
+    unavailable_paths: Optional[set[Path]] = None,
+) -> Optional[float]:
+    if unavailable_paths is not None and path in unavailable_paths:
+        return None
     try:
         raw = path.read_text(encoding="utf-8", errors="replace").strip()
         mc = int(raw)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        if exc.errno == errno.ENODATA and unavailable_paths is not None:
+            unavailable_paths.add(path)
+            LOG.debug("Skipping unavailable sensor channel %s (%s): %s", label, path, exc)
+        errors.append(f"{label}: {exc}")
+        return None
+    except ValueError as exc:
         errors.append(f"{label}: {exc}")
         return None
     if not (TEMP_MIN_MC <= mc <= TEMP_MAX_MC):
@@ -433,7 +483,10 @@ def _read_temp_c(path: Path, label: str, errors: list[str]) -> Optional[float]:
     return round(mc / 1000.0, 2)
 
 
-def read_sensors(paths: SystemPaths) -> SensorReading:
+def read_sensors(
+    paths: SystemPaths,
+    unavailable_paths: Optional[set[Path]] = None,
+) -> SensorReading:
     """Read die, battery, and board sensors from thermal zones and hwmon."""
     die_vals: list[float] = []
     battery_vals: list[float] = []
@@ -451,13 +504,13 @@ def read_sensors(paths: SystemPaths) -> SensorReading:
                 continue
             if tz_type in DIE_THERMAL_ZONE_TYPES:
                 key = f"tz:{tz.name}:{tz_type}"
-                val = _read_temp_c(tz / "temp", key, errors)
+                val = _read_temp_c(tz / "temp", key, errors, unavailable_paths)
                 if val is not None:
                     raw[key] = val
                     die_vals.append(val)
             elif tz_type in BATTERY_THERMAL_ZONE_TYPES:
                 key = f"tz:{tz.name}:{tz_type}"
-                val = _read_temp_c(tz / "temp", key, errors)
+                val = _read_temp_c(tz / "temp", key, errors, unavailable_paths)
                 if val is not None:
                     raw[key] = val
                     battery_vals.append(val)
@@ -479,25 +532,25 @@ def read_sensors(paths: SystemPaths) -> SensorReading:
                 label = _read_text(hwmon / f"{base}_label") or base
                 key = f"hwmon:{name}:{label}"
                 if name == "apple_pmp":
-                    val = _read_temp_c(tf, key, errors)
+                    val = _read_temp_c(tf, key, errors, unavailable_paths)
                     if val is not None:
                         raw[key] = val
                         die_vals.append(val)
                 elif name == "macsmc_hwmon":
                     if label == BATTERY_HOTSPOT_LABEL:
-                        val = _read_temp_c(tf, key, errors)
+                        val = _read_temp_c(tf, key, errors, unavailable_paths)
                         if val is not None:
                             raw[key] = val
                             battery_vals.append(val)
                     elif label in BOARD_SENSOR_LABELS:
-                        val = _read_temp_c(tf, key, errors)
+                        val = _read_temp_c(tf, key, errors, unavailable_paths)
                         if val is not None:
                             raw[key] = val
                             board_vals.append(val)
                     elif label.startswith("SoC die"):
                         # Keep diagnostic visibility without duplicating die zone unnecessarily
                         # unless die_vals would be empty; include only valid readings in raw.
-                        val = _read_temp_c(tf, key, errors)
+                        val = _read_temp_c(tf, key, errors, unavailable_paths)
                         if val is not None:
                             raw[key] = val
                             die_vals.append(val)
@@ -606,8 +659,13 @@ def compute_target_caps(tier: int, policies: list[CpuPolicy], cfg: Config) -> di
 class JournalWatcher:
     """Background thread tailing kernel journal for SMC thermal pressure sleep events."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_s: float = 20.0,
+    ) -> None:
         self._clock = clock
+        self._cooldown_s = cooldown_s
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._proc: Optional[subprocess.Popen[str]] = None
@@ -680,9 +738,7 @@ class JournalWatcher:
                 for line in proc.stdout:
                     if self._stop_event.is_set():
                         break
-                    # Default cooldown for burst grouping inside watcher; state machine
-                    # uses config's smc_event_cooldown_s.
-                    self.record_line(line, cooldown_s=20.0)
+                    self.record_line(line, cooldown_s=self._cooldown_s)
             except OSError:
                 pass
             finally:
@@ -723,6 +779,23 @@ class SystemActions:
             if os.path.exists("/usr/bin/notify-send")
             else shutil.which("notify-send")
         )
+        self._sleep_bin = (
+            "/usr/bin/sleep"
+            if os.path.exists("/usr/bin/sleep")
+            else (shutil.which("sleep") or "/bin/sleep")
+        )
+        self._hold_proc: Optional[subprocess.Popen[str]] = None
+        self._hold_dry_run_active: bool = False
+        self._last_warn_ts: dict[str, float] = {}
+
+    def _warn_rate_limited(
+        self, key: str, msg: str, *args: object, cooldown_s: float = 30.0
+    ) -> None:
+        now = time.monotonic()
+        last = self._last_warn_ts.get(key)
+        if last is None or (now - last) >= cooldown_s:
+            self._last_warn_ts[key] = now
+            LOG.warning(msg, *args)
 
     def read_sysfs_profile(self) -> Optional[str]:
         prof_path = find_apple_clpc_profile_path(self.paths)
@@ -759,30 +832,167 @@ class SystemActions:
             LOG.info("[dry-run] Would set power profile to %s", ppd_profile)
             return True
 
-        if self._ppd_bin:
-            try:
-                res = subprocess.run(
-                    [self._ppd_bin, "set", ppd_profile],
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0,
-                    check=False,
-                )
-                if res.returncode == 0:
-                    return True
-                LOG.debug("powerprofilesctl set %s failed: %s", ppd_profile, res.stderr.strip())
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                LOG.debug("powerprofilesctl set %s error: %s", ppd_profile, exc)
+        if not self._ppd_bin:
+            self._warn_rate_limited(
+                "ppd-missing",
+                "powerprofilesctl not found; cannot set profile to %s",
+                ppd_profile,
+            )
+            return False
 
-        prof_path = find_apple_clpc_profile_path(self.paths)
-        kernel_prof = PPD_TO_KERNEL_PROFILE.get(ppd_profile)
-        if prof_path is not None and kernel_prof:
-            try:
-                prof_path.write_text(f"{kernel_prof}\n", encoding="utf-8")
+        try:
+            res = subprocess.run(
+                [self._ppd_bin, "set", ppd_profile],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if res.returncode == 0:
                 return True
-            except OSError as exc:
-                LOG.warning("Failed to write %s to %s: %s", kernel_prof, prof_path, exc)
+            self._warn_rate_limited(
+                f"set-profile-{ppd_profile}",
+                "powerprofilesctl set %s failed (rc=%d): %s",
+                ppd_profile,
+                res.returncode,
+                res.stderr.strip(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self._warn_rate_limited(
+                f"set-profile-{ppd_profile}",
+                "powerprofilesctl set %s error: %s",
+                ppd_profile,
+                exc,
+            )
         return False
+
+    def is_holding_profile(self) -> bool:
+        if self.dry_run:
+            return self._hold_dry_run_active
+        proc = self._hold_proc
+        if proc is None:
+            return False
+        if proc.poll() is not None:
+            self._close_hold_stderr(proc)
+            self._hold_proc = None
+            return False
+        return True
+
+    @staticmethod
+    def _close_hold_stderr(proc: subprocess.Popen[str]) -> None:
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    def hold_profile(
+        self,
+        ppd_profile: str,
+        reason: str = "aurora-thermal-guard: thermal throttling",
+    ) -> bool:
+        if ppd_profile != "power-saver":
+            raise ValueError(f"Refusing to hold disallowed profile: {ppd_profile!r}")
+        if self.is_holding_profile():
+            return True
+        if self.dry_run:
+            LOG.info("[dry-run] Would hold %s profile (%s)", ppd_profile, reason)
+            self._hold_dry_run_active = True
+            return True
+        if not self._ppd_bin:
+            self._warn_rate_limited(
+                "ppd-missing",
+                "powerprofilesctl not found; cannot hold profile %s",
+                ppd_profile,
+            )
+            return False
+        try:
+            proc = subprocess.Popen(
+                [
+                    self._ppd_bin,
+                    "launch",
+                    "-p",
+                    ppd_profile,
+                    "-r",
+                    reason,
+                    "-i",
+                    "aurora-thermal-guard",
+                    "--",
+                    self._sleep_bin,
+                    "infinity",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self._warn_rate_limited(
+                "hold-profile",
+                "Failed to spawn powerprofilesctl launch hold: %s",
+                exc,
+            )
+            return False
+
+        # Brief check to catch immediate D-Bus/argument failure.
+        time.sleep(0.05)
+        if proc.poll() is not None:
+            err = ""
+            if proc.stderr is not None:
+                try:
+                    err = proc.stderr.read().strip()
+                except OSError:
+                    pass
+                self._close_hold_stderr(proc)
+            self._warn_rate_limited(
+                "hold-profile",
+                "powerprofilesctl launch hold exited immediately (rc=%d): %s",
+                proc.returncode,
+                err,
+            )
+            return False
+
+        self._hold_proc = proc
+        return True
+
+    def release_profile_hold(self) -> bool:
+        if self.dry_run:
+            if self._hold_dry_run_active:
+                LOG.info("[dry-run] Would release power-saver profile hold")
+                self._hold_dry_run_active = False
+            return True
+        proc = self._hold_proc
+        self._hold_proc = None
+        if proc is None:
+            return True
+        try:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            self._close_hold_stderr(proc)
+        return True
+
+    def read_scaling_max_freq(self, policy: CpuPolicy) -> Optional[int]:
+        return _read_int(policy.path / "scaling_max_freq")
 
     def write_scaling_max_freq(self, policy: CpuPolicy, khz: int) -> bool:
         if self.dry_run:
@@ -966,6 +1176,11 @@ class ThermalGuard:
         self.saved_profile: Optional[str] = None
         self.performance_demotions: int = 0
         self.suspend_triggered: bool = False
+        self.sysfs_writes: int = 0
+        self.profile_writes: int = 0
+        self.status_writes: int = 0
+        self.last_cpu_busy_pct: Optional[float] = None
+        self.last_tier_transition_ts: Optional[float] = None
 
         self._below_release_since: dict[int, Optional[float]] = {
             TIER_WARM: None,
@@ -973,6 +1188,18 @@ class ThermalGuard:
             TIER_CRITICAL: None,
             TIER_EMERGENCY: None,
         }
+        self._enter_since: dict[int, Optional[float]] = {
+            TIER_WARM: None,
+            TIER_HOT: None,
+        }
+        self._last_cap_verify_ts: dict[str, float] = {}
+        self._last_release_ts: Optional[float] = None
+        self._profile_latched: bool = False
+        self._profile_restore_after_ts: Optional[float] = None
+        self._last_profile_fail_ts: Optional[float] = None
+        self._prev_cpu_totals: Optional[tuple[int, int]] = None
+        self._unavailable_sensor_paths: set[Path] = set()
+
         self._emergency_die_since: Optional[float] = None
         self._last_ppd_check_ts: Optional[float] = None
         self._last_notify_ts: Optional[float] = None
@@ -1106,19 +1333,122 @@ class ThermalGuard:
             return ppd_prof
         return self.active_profile
 
-    def _enforce_performance_guard(self, profile: Optional[str]) -> Optional[str]:
+    def _enforce_performance_guard(
+        self, profile: Optional[str], now: float
+    ) -> Optional[str]:
         if (
             profile == "performance"
             and self.cfg.disallow_performance_on_fanless
             and (self.device.is_fanless_mac or self.cfg.mode == "always")
         ):
+            if not self._can_retry_profile(now):
+                return profile
             LOG.warning(
                 "Demoting disallowed 'performance' profile to 'balanced' on fanless Mac"
             )
             if self.actions.set_profile("balanced"):
                 self.performance_demotions += 1
+                self.profile_writes += 1
+                self._last_profile_fail_ts = None
                 return "balanced"
+            self._last_profile_fail_ts = now
         return profile
+
+    def _can_retry_profile(self, now: float) -> bool:
+        if self._last_profile_fail_ts is None:
+            return True
+        return (now - self._last_profile_fail_ts) >= self.cfg.profile_retry_cooldown_s
+
+    def _profile_restore_pending(self) -> bool:
+        return (
+            self._profile_latched
+            and self.tier == TIER_NORMAL
+            and self._profile_restore_after_ts is not None
+        )
+
+    def _sample_cpu_busy(self) -> Optional[float]:
+        try:
+            with self.paths.proc_stat.open("r", encoding="utf-8", errors="replace") as fh:
+                line = fh.readline()
+        except OSError:
+            return None
+        if not line.startswith("cpu "):
+            return None
+        parts = line.split()
+        try:
+            vals = [int(x) for x in parts[1:]]
+        except ValueError:
+            return None
+        if len(vals) < 4:
+            return None
+        # Sum user..steal (first 8 fields when present; ignore guest/guest_nice duplicates).
+        total = sum(vals[:8])
+        idle = vals[3] + (vals[4] if len(vals) >= 5 else 0)
+        prev = self._prev_cpu_totals
+        self._prev_cpu_totals = (total, idle)
+        if prev is None:
+            return None
+        d_total = total - prev[0]
+        d_idle = idle - prev[1]
+        if d_total <= 0:
+            return None
+        busy = 100.0 * max(0.0, min(1.0, 1.0 - (d_idle / d_total)))
+        return round(busy, 1)
+
+    def _read_power_budget_cap(self, policy: CpuPolicy) -> Optional[int]:
+        pb_path_str = self.cfg.power_budget_status_file
+        if not pb_path_str:
+            return None
+        try:
+            data = json.loads(Path(pb_path_str).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        candidates: list[int] = []
+
+        def _add_cap(caps_obj: object) -> None:
+            if not isinstance(caps_obj, dict):
+                return
+            val = caps_obj.get(policy.name)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                int_val = int(val)
+                if 0 < int_val < policy.max_freq:
+                    candidates.append(int_val)
+
+        if data.get("capping") is True:
+            _add_cap(data.get("caps_khz"))
+
+        gh = data.get("gpu_headroom")
+        if isinstance(gh, dict) and gh.get("state") == "capping":
+            _add_cap(gh.get("caps_khz"))
+
+        return min(candidates) if candidates else None
+
+    def _release_policy(self, policy: CpuPolicy) -> bool:
+        pb_cap = self._read_power_budget_cap(policy)
+        if pb_cap is not None:
+            LOG.info(
+                "Releasing %s to aurora-power-budget cap %d kHz",
+                policy.name,
+                pb_cap,
+            )
+            ok = self.actions.write_scaling_max_freq(policy, pb_cap)
+        else:
+            ok = self.actions.release_scaling_max_freq(policy)
+        if ok:
+            self.sysfs_writes += 1
+        return ok
+
+    def _rebound_bypass_active(self, now: float) -> bool:
+        if self._last_release_ts is None:
+            return False
+        return (now - self._last_release_ts) <= self.cfg.rebound_bypass_s
+
+    def _clear_enter_timers(self) -> None:
+        for t in self._enter_since:
+            self._enter_since[t] = None
 
     def _maybe_notify(self, now: float, tier: int, sensors: SensorReading) -> None:
         if not self.cfg.notify_enabled or tier < TIER_CRITICAL:
@@ -1185,6 +1515,7 @@ class ThermalGuard:
         current_profile: Optional[str],
         now: float,
     ) -> None:
+        self.last_tier_transition_ts = round(self.wall_clock(), 3)
         LOG.warning(
             "Thermal tier transition: %s -> %s (die=%sC battery=%sC board=%sC)",
             TIER_NAMES[old_tier],
@@ -1193,26 +1524,27 @@ class ThermalGuard:
             f"{sensors.battery_c:.1f}" if sensors.battery_c is not None else "n/a",
             f"{sensors.board_c:.1f}" if sensors.board_c is not None else "n/a",
         )
-        # Entering >= HOT saves balanced profile (never performance).
-        if old_tier < TIER_HOT <= new_tier:
-            if current_profile == "balanced":
-                self.saved_profile = "balanced"
-            else:
-                self.saved_profile = None
+        # Latch power-saver enforcement whenever entering >= HOT.
+        if new_tier >= TIER_HOT:
+            self._profile_latched = True
+            self._profile_restore_after_ts = None
+        elif new_tier >= TIER_WARM and self._profile_restore_after_ts is not None:
+            # Re-escalation before cooldown finishes cancels pending restore.
+            self._profile_restore_after_ts = None
 
-        # Reset hold timer for the newly entered tier.
+        # Reset hold and entry debounce timers on transition.
         for t in self._below_release_since:
             self._below_release_since[t] = None
+        self._clear_enter_timers()
 
         if new_tier == TIER_NORMAL:
             self._release_all_caps()
             self._emergency_die_since = None
-            if self.saved_profile == "balanced":
-                LOG.info("Restoring pre-throttle profile: balanced")
-                self.actions.set_profile("balanced")
-                self.active_profile = "balanced"
-            self.saved_profile = None
             self.suspend_triggered = False
+            if old_tier >= TIER_WARM:
+                self._last_release_ts = now
+            if self._profile_latched:
+                self._profile_restore_after_ts = now + self.cfg.profile_restore_cooldown_s
 
     def _release_all_caps(self) -> None:
         if not self.active_caps:
@@ -1220,59 +1552,232 @@ class ThermalGuard:
         for pol_name in list(self.active_caps):
             pol = self._policy_map.get(pol_name)
             if pol is not None:
-                self.actions.release_scaling_max_freq(pol)
+                self._release_policy(pol)
         self.active_caps.clear()
+        self._last_cap_verify_ts.clear()
 
-    def step(self, *, sensors: Optional[SensorReading] = None, force_ppd: bool = False) -> dict:
+    def _manage_profile_enforcement(
+        self, now: float, busy_pct: Optional[float]
+    ) -> None:
+        method = self.cfg.profile_method
+
+        # In legacy 'set' mode, clear saved_profile if user manually switched away.
+        if (
+            method == "set"
+            and self.saved_profile is not None
+            and self.active_profile is not None
+            and self.active_profile != "power-saver"
+        ):
+            LOG.info(
+                "Profile changed externally to %s; clearing saved_profile",
+                self.active_profile,
+            )
+            self.saved_profile = None
+
+        # Check if a latched power-saver hold/profile is ready to release.
+        if (
+            self.tier == TIER_NORMAL
+            and self._profile_latched
+            and self._profile_restore_after_ts is not None
+            and now >= self._profile_restore_after_ts
+            and (busy_pct is None or busy_pct < self.cfg.release_max_cpu_busy_pct)
+        ):
+            if method == "hold":
+                if self.actions.is_holding_profile():
+                    LOG.info("Releasing power-saver profile hold after cooldown")
+                    self.actions.release_profile_hold()
+                    self.profile_writes += 1
+                    self._last_ppd_check_ts = None
+                self._profile_latched = False
+                self._profile_restore_after_ts = None
+                return
+            else:
+                if (
+                    self.saved_profile == "balanced"
+                    and self.active_profile == "power-saver"
+                ):
+                    if not self._can_retry_profile(now):
+                        return
+                    LOG.info("Restoring pre-throttle profile: balanced")
+                    if self.actions.set_profile("balanced"):
+                        self.active_profile = "balanced"
+                        self.profile_writes += 1
+                        self._last_profile_fail_ts = None
+                        self.saved_profile = None
+                        self._profile_latched = False
+                        self._profile_restore_after_ts = None
+                    else:
+                        self._last_profile_fail_ts = now
+                else:
+                    self.saved_profile = None
+                    self._profile_latched = False
+                    self._profile_restore_after_ts = None
+                return
+
+        # Keep power-saver enforced while in >= HOT or latched during WARM/cooldown.
+        want_power_saver = self.tier >= TIER_HOT or self._profile_latched
+        if not want_power_saver:
+            return
+
+        if method == "hold":
+            # Never hold power-saver on top of 'performance' (releasing would restore performance).
+            if self.active_profile == "performance":
+                return
+            holding = self.actions.is_holding_profile()
+            if holding and self.active_profile == "power-saver":
+                return
+            if not self._can_retry_profile(now):
+                return
+            # Stale hold (e.g. battery-profile.py or user ran 'powerprofilesctl set balanced')
+            # or exited hold subprocess: clean up before re-acquiring.
+            if holding:
+                LOG.info(
+                    "Detected stale power-saver hold (active_profile=%s); re-acquiring",
+                    self.active_profile,
+                )
+                self.actions.release_profile_hold()
+            if self.actions.hold_profile("power-saver"):
+                self.active_profile = "power-saver"
+                self.profile_writes += 1
+                self._last_profile_fail_ts = None
+            else:
+                self._last_profile_fail_ts = now
+        else:
+            # Legacy 'set' mode: only re-enforce actively when tier >= HOT.
+            if self.tier >= TIER_HOT and self.active_profile != "power-saver":
+                if not self._can_retry_profile(now):
+                    return
+                prev_profile = self.active_profile
+                if self.actions.set_profile("power-saver"):
+                    self.active_profile = "power-saver"
+                    self.profile_writes += 1
+                    self._last_profile_fail_ts = None
+                    if prev_profile == "balanced":
+                        self.saved_profile = "balanced"
+                else:
+                    self._last_profile_fail_ts = now
+
+    def step(
+        self,
+        *,
+        sensors: Optional[SensorReading] = None,
+        force_ppd: bool = False,
+        cpu_busy_pct: object = _UNSET,
+    ) -> dict:
         """Execute a single telemetry, policy, and state-machine tick."""
         now = self.clock()
         self._sync_journal_watcher()
-        reading = sensors if sensors is not None else read_sensors(self.paths)
+        reading = (
+            sensors
+            if sensors is not None
+            else read_sensors(
+                self.paths, unavailable_paths=self._unavailable_sensor_paths
+            )
+        )
         self._last_sensors = reading
+
+        if cpu_busy_pct is _UNSET:
+            busy_pct = self._sample_cpu_busy()
+        else:
+            busy_pct = cpu_busy_pct  # type: ignore[assignment]
+        self.last_cpu_busy_pct = busy_pct
 
         # Read and guard active power profile.
         current_profile = self._poll_profile(now, force_ppd=force_ppd)
-        current_profile = self._enforce_performance_guard(current_profile)
+        current_profile = self._enforce_performance_guard(current_profile, now)
         self.active_profile = current_profile
 
         old_tier = self.tier
         triggered = self._highest_triggered_tier(reading, now)
 
         if triggered > self.tier:
-            self.tier = triggered
-            self._apply_tier_transition(old_tier, self.tier, reading, current_profile, now)
-        elif self.tier > TIER_NORMAL:
-            if self._below_release_for_tier(self.tier, reading, now):
-                since = self._below_release_since[self.tier]
-                if since is None:
-                    self._below_release_since[self.tier] = now
-                elif (now - since) >= self._hold_time_for_tier(self.tier):
-                    self.tier -= 1
+            if triggered >= TIER_CRITICAL or self._rebound_bypass_active(now):
+                self.tier = triggered
+                self._apply_tier_transition(
+                    old_tier, self.tier, reading, current_profile, now
+                )
+            else:
+                for t in (TIER_WARM, TIER_HOT):
+                    if triggered >= t and self.tier < t:
+                        if self._enter_since[t] is None:
+                            self._enter_since[t] = now
+                    else:
+                        self._enter_since[t] = None
+
+                next_tier: Optional[int] = None
+                if (
+                    triggered >= TIER_HOT
+                    and self.tier < TIER_HOT
+                    and self._enter_since[TIER_HOT] is not None
+                    and (now - self._enter_since[TIER_HOT])
+                    >= self.cfg.tier2_enter_debounce_s
+                ):
+                    next_tier = TIER_HOT
+                elif (
+                    triggered >= TIER_WARM
+                    and self.tier < TIER_WARM
+                    and self._enter_since[TIER_WARM] is not None
+                    and (now - self._enter_since[TIER_WARM])
+                    >= self.cfg.tier1_enter_debounce_s
+                ):
+                    next_tier = TIER_WARM
+
+                if next_tier is not None:
+                    self.tier = next_tier
                     self._apply_tier_transition(
                         old_tier, self.tier, reading, current_profile, now
                     )
-            else:
-                self._below_release_since[self.tier] = None
+        else:
+            self._clear_enter_timers()
+            if self.tier > TIER_NORMAL:
+                if self._below_release_for_tier(self.tier, reading, now):
+                    since = self._below_release_since[self.tier]
+                    if since is None:
+                        self._below_release_since[self.tier] = now
+                    elif (now - since) >= self._hold_time_for_tier(self.tier):
+                        load_blocks_release = (
+                            self.tier == TIER_WARM
+                            and busy_pct is not None
+                            and busy_pct >= self.cfg.release_max_cpu_busy_pct
+                        )
+                        if not load_blocks_release:
+                            self.tier -= 1
+                            self._apply_tier_transition(
+                                old_tier, self.tier, reading, current_profile, now
+                            )
+                else:
+                    self._below_release_since[self.tier] = None
 
-        # Enforce active tier controls.
-        if self.tier >= TIER_HOT and self.active_profile != "power-saver":
-            if self.actions.set_profile("power-saver"):
-                self.active_profile = "power-saver"
+        # Enforce profile policy (HoldProfile primary or legacy set mode).
+        self._manage_profile_enforcement(now, busy_pct)
 
         if self.tier >= TIER_WARM:
             caps = compute_target_caps(self.tier, self.policies, self.cfg)
             for pol_name, khz in caps.items():
                 pol = self._policy_map.get(pol_name)
-                if pol is not None:
-                    self.actions.write_scaling_max_freq(pol, khz)
-                    self.active_caps[pol_name] = khz
+                if pol is None:
+                    continue
+                if self.active_caps.get(pol_name) != khz:
+                    if self.actions.write_scaling_max_freq(pol, khz):
+                        self.active_caps[pol_name] = khz
+                        self._last_cap_verify_ts[pol_name] = now
+                        self.sysfs_writes += 1
+                elif (
+                    now - self._last_cap_verify_ts.get(pol_name, float("-inf"))
+                ) >= self.cfg.cap_verify_interval_s:
+                    self._last_cap_verify_ts[pol_name] = now
+                    cur = self.actions.read_scaling_max_freq(pol)
+                    if cur is not None and cur > khz:
+                        if self.actions.write_scaling_max_freq(pol, khz):
+                            self.sysfs_writes += 1
             # Release any policy no longer capped in this tier (e.g. HOT -> WARM releases E-cores)
             for pol_name in list(self.active_caps):
                 if pol_name not in caps:
                     pol = self._policy_map.get(pol_name)
                     if pol is not None:
-                        self.actions.release_scaling_max_freq(pol)
+                        self._release_policy(pol)
                     del self.active_caps[pol_name]
+                    self._last_cap_verify_ts.pop(pol_name, None)
 
         if self.tier >= TIER_CRITICAL:
             self._maybe_notify(now, self.tier, reading)
@@ -1310,11 +1815,43 @@ class ThermalGuard:
             "active_caps_khz": dict(sorted(self.active_caps.items())),
             "active_profile": self.active_profile,
             "saved_profile": self.saved_profile,
+            "profile_method": self.cfg.profile_method,
+            "profile_hold_active": self.actions.is_holding_profile(),
+            "profile_restore_pending": self._profile_restore_pending(),
+            "cpu_busy_pct": self.last_cpu_busy_pct,
+            "sysfs_writes": self.sysfs_writes,
+            "profile_writes": self.profile_writes,
+            "status_writes": self.status_writes,
+            "last_tier_transition_ts": self.last_tier_transition_ts,
             "smc_event_count": self._smc_event_count,
             "smc_last_event_ts": self._smc_last_event_ts,
             "performance_demotions": self.performance_demotions,
             "suspend_triggered": self.suspend_triggered,
         }
+
+    @staticmethod
+    def _status_signature(status: dict) -> tuple:
+        return (
+            status["tier"],
+            tuple(sorted(status["active_caps_khz"].items())),
+            status["active_profile"],
+            status["saved_profile"],
+            status["profile_hold_active"],
+            status["profile_restore_pending"],
+            status["suspend_triggered"],
+            status["smc_event_count"],
+            status["performance_demotions"],
+            status["dry_run"],
+            status["active"],
+        )
+
+    def _write_status(self, status: dict) -> bool:
+        next_count = self.status_writes + 1
+        status["status_writes"] = next_count
+        if write_status_atomic(self.cfg.status_file, status):
+            self.status_writes = next_count
+            return True
+        return False
 
     def poll_interval(self) -> float:
         return (
@@ -1332,16 +1869,25 @@ class ThermalGuard:
         if self.active_caps:
             LOG.info("Releasing active CPU frequency caps on shutdown")
             self._release_all_caps()
-        if self.saved_profile == "balanced":
+        if self.cfg.profile_method == "hold":
+            if self.actions.is_holding_profile():
+                LOG.info("Releasing power-saver profile hold on shutdown")
+                self.actions.release_profile_hold()
+                self.profile_writes += 1
+        elif self.saved_profile == "balanced" and self.active_profile == "power-saver":
             LOG.info("Restoring saved 'balanced' profile on shutdown")
-            self.actions.set_profile("balanced")
-            self.saved_profile = None
+            if self.actions.set_profile("balanced"):
+                self.active_profile = "balanced"
+                self.profile_writes += 1
+        self.saved_profile = None
+        self._profile_latched = False
+        self._profile_restore_after_ts = None
 
     def run(self, stop_event: threading.Event) -> int:
         if not self.active:
             LOG.info("aurora-thermal-guard inactive: %s", self.active_reason)
             status = self.build_status()
-            write_status_atomic(self.cfg.status_file, status)
+            self._write_status(status)
             return 0
 
         LOG.info(
@@ -1361,19 +1907,34 @@ class ThermalGuard:
         )
 
         if self.cfg.enable_journal_watcher:
-            self.journal_watcher = JournalWatcher(clock=self.clock)
+            self.journal_watcher = JournalWatcher(
+                clock=self.clock, cooldown_s=self.cfg.smc_event_cooldown_s
+            )
             self.journal_watcher.start()
 
         atexit.register(self.cleanup)
         try:
             first = True
+            last_sig: Optional[tuple] = None
+            last_status_write_ts: Optional[float] = None
             while not stop_event.is_set():
                 status = self.step(force_ppd=first)
+                sig = self._status_signature(status)
+                now = self.clock()
+                if (
+                    first
+                    or sig != last_sig
+                    or last_status_write_ts is None
+                    or (now - last_status_write_ts) >= self.cfg.status_write_interval_s
+                ):
+                    if self._write_status(status):
+                        last_sig = sig
+                        last_status_write_ts = now
                 first = False
-                write_status_atomic(self.cfg.status_file, status)
                 stop_event.wait(self.poll_interval())
         finally:
             self.cleanup()
+            self._write_status(self.build_status())
         return 0
 
 

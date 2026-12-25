@@ -23,9 +23,14 @@ On `apple,j715` / `apple,t8132` running kernel `7.4.0-95.fc45.aurora.sprr.aarch6
 
 - **Auto-detection:** Activates in `mode = auto` only on Apple Silicon (`apple,arm-platform`) machines with zero `fan*_input` sensors and either `"MacBook Air"` in `/proc/device-tree/model` or a system battery (`type=Battery`, excluding peripheral batteries such as `hidpp_battery_*`). Exits cleanly (`0`) on fan-cooled Macs, desktops, and non-Apple hardware so bundling by default in Aurora Fedora is safe.
 - **Polling:** `1.0 s` in `NORMAL`, `0.5 s` in Tier >= 1.
-- **Escalation vs. Release:** Jumps immediately **up** to the highest triggered tier on spikes. Steps **down** one tier at a time only after all release thresholds for the current tier remain satisfied for the hold duration.
-- **Kernel Log Watcher:** Background thread tailing `journalctl -k -f -n 0 -o cat` matching `SMC Thermal pressure initiated Sleep` and `systemctl: sleep OS (1)`.
-- **Cooperation with `aurora-power-budget`:** Never writes `scaling_max_freq` in Tier 0 (`NORMAL`). Re-asserts active caps on every tick while Tier >= 1. Releases caps (`2147483647`, falling back to `cpuinfo_max_freq` on `EINVAL`/`ERANGE`) on return to Tier 0 and on clean shutdown (`SIGTERM`/`SIGINT`).
+- **Escalation vs. Release:** Jumps immediately **up** to `CRITICAL`/`EMERGENCY` (and during the `rebound_bypass_s` window after a recent `WARM → NORMAL` release); debounces `WARM` (`2.0 s`) and `HOT` (`1.0 s`) entries to ignore transient spikes. Steps **down** one tier at a time after release thresholds remain satisfied for the hold duration, keeping `WARM` active while CPU busy >= `release_max_cpu_busy_pct` (`65%`).
+- **Kernel Log Watcher:** Background thread tailing `journalctl -k -f -n 0 -o cat` matching `SMC Thermal pressure initiated Sleep` and `systemctl: sleep OS (1)` using `smc_event_cooldown_s`.
+- **Zero-Conflict PPD & `aurora-power-budget` Cooperation:**
+  - Never writes `/sys/class/platform-profile/.../profile` directly; all profile changes go through `powerprofilesctl`.
+  - Default `profile_method = hold` enforces `power-saver` via PPD native `HoldProfile` (`powerprofilesctl launch`), keeping it latched through `WARM` and for `profile_restore_cooldown_s` (`30 s`) in `NORMAL` while load settles. Releasing only drops the hold (never forces `balanced`), preserving underlying battery `power-saver`. Detects and re-acquires stale holds if another client (`battery-profile.py`, user) calls `powerprofilesctl set`. Demotes `performance` to `balanced` before holding.
+  - Edge-triggered `scaling_max_freq` writes: never writes in `NORMAL`, writes once on tier cap change, and verifies on `cap_verify_interval_s` (`5 s`) only re-writing if `cur > target` (never lifting a lower kernel or `aurora-power-budget` cap).
+  - Cooperative release: checks `/run/aurora-power-budget/status.json` (`caps_khz` when `capping: true` and `gpu_headroom.caps_khz` when `state == "capping"`) and releases to `min(candidates)` instead of unbounded when `aurora-power-budget` is capping.
+  - Skips dead `ENODATA` sensor channels after first observation and throttles `status.json` writes to semantic changes or `status_write_interval_s` (`5 s`).
 
 | Tier | Name | Trigger (OR) | Release (AND) + Hold | P-core Cap (M4 J715) | E-core Cap (M4 J715) | Profile & Actions |
 |---:|---|---|---|---|---|---|
@@ -53,7 +58,10 @@ Default config path: `/etc/aurora/thermal-guard.conf` (see [`thermal-guard.conf`
 - `mode`: `auto` (default), `always`, or `off`
 - `poll_interval_normal_s` (`1.0`), `poll_interval_active_s` (`0.5`)
 - `disallow_performance_on_fanless` (`true`)
-- `tier{1..4}_*`: trigger thresholds, release thresholds, hold timers, and OPP ratios
+- `profile_method` (`hold` default; `set` legacy fallback), `profile_retry_cooldown_s` (`5.0`), `profile_restore_cooldown_s` (`30.0`)
+- `release_max_cpu_busy_pct` (`65.0`), `rebound_bypass_s` (`15.0`), `cap_verify_interval_s` (`5.0`), `status_write_interval_s` (`5.0`)
+- `power_budget_status_file` (`/run/aurora-power-budget/status.json`)
+- `tier{1..4}_*`: trigger thresholds, release thresholds, entry debounce (`tier1_enter_debounce_s = 2.0`, `tier2_enter_debounce_s = 1.0`), hold timers, and OPP ratios
 - `emergency_suspend` (`true`), `smc_sleep_grace_s` (`15.0`), `emergency_die_suspend_c` (`108.0`), `emergency_die_suspend_s` (`10.0`)
 - `notify_enabled` (`true`), `notify_cooldown_s` (`60.0`)
 - `enable_journal_watcher` (`true`)
@@ -99,7 +107,7 @@ Measured live on `Apple MacBook Air (15-inch, M4, 2025)` (`apple,j715`, `apple,t
 
 **Performance-mode demotion check:** Running `powerprofilesctl set performance` was automatically demoted back to `balanced` within ~3 s with a journal warning and incremented `performance_demotions`.
 
-> **Observed v0.1.0 note:** When `WARM → NORMAL` restored `balanced` during a continuous 10-core burn, two brief ~1 s spikes reached 94.0–94.8 °C (`aurora-g16` briefly logged 98.75 °C) before `aurora-thermal-guard` immediately jumped `NORMAL → CRITICAL` and snapped die temps back down to ~66–67 °C. Keeping `power-saver` latched until load drops is a natural future refinement for v0.2.0.
+> **Resolved in v0.2.0:** `aurora-thermal-guard` v0.2.0 fixes the rebound spikes observed above via PPD native `HoldProfile`, latched `power-saver` cooldown (`profile_restore_cooldown_s`), load-aware `WARM → NORMAL` release (`release_max_cpu_busy_pct`), entry debounce, rebound bypass, edge-triggered `scaling_max_freq` writes with read-back verification, and cooperative `aurora-power-budget` release.
 
 ## Upstream Links
 
