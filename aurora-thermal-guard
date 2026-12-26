@@ -59,6 +59,7 @@ BOARD_SENSOR_LABELS = frozenset({
 BATTERY_HOTSPOT_LABEL = "Battery Hotspot"
 DIE_THERMAL_ZONE_TYPES = frozenset({"apple-pmp-die", "macsmc_soc_die"})
 BATTERY_THERMAL_ZONE_TYPES = frozenset({"macsmc-battery"})
+PMP_AUX_RETRY_S = 30.0
 
 SMC_SLEEP_RE = re.compile(
     r"SMC Thermal pressure initiated Sleep|systemctl: sleep OS \(1\)"
@@ -504,13 +505,13 @@ def read_sensors(
                 continue
             if tz_type in DIE_THERMAL_ZONE_TYPES:
                 key = f"tz:{tz.name}:{tz_type}"
-                val = _read_temp_c(tz / "temp", key, errors, unavailable_paths)
+                val = _read_temp_c(tz / "temp", key, errors)
                 if val is not None:
                     raw[key] = val
                     die_vals.append(val)
             elif tz_type in BATTERY_THERMAL_ZONE_TYPES:
                 key = f"tz:{tz.name}:{tz_type}"
-                val = _read_temp_c(tz / "temp", key, errors, unavailable_paths)
+                val = _read_temp_c(tz / "temp", key, errors)
                 if val is not None:
                     raw[key] = val
                     battery_vals.append(val)
@@ -532,25 +533,28 @@ def read_sensors(
                 label = _read_text(hwmon / f"{base}_label") or base
                 key = f"hwmon:{name}:{label}"
                 if name == "apple_pmp":
-                    val = _read_temp_c(tf, key, errors, unavailable_paths)
+                    # Only optional per-cluster channels may be power-gated.
+                    # Always retry the aggregate and primary sensor paths.
+                    optional = label != "PMP aggregate die hotspot"
+                    val = _read_temp_c(tf, key, errors, unavailable_paths if optional else None)
                     if val is not None:
                         raw[key] = val
                         die_vals.append(val)
                 elif name == "macsmc_hwmon":
                     if label == BATTERY_HOTSPOT_LABEL:
-                        val = _read_temp_c(tf, key, errors, unavailable_paths)
+                        val = _read_temp_c(tf, key, errors)
                         if val is not None:
                             raw[key] = val
                             battery_vals.append(val)
                     elif label in BOARD_SENSOR_LABELS:
-                        val = _read_temp_c(tf, key, errors, unavailable_paths)
+                        val = _read_temp_c(tf, key, errors)
                         if val is not None:
                             raw[key] = val
                             board_vals.append(val)
                     elif label.startswith("SoC die"):
                         # Keep diagnostic visibility without duplicating die zone unnecessarily
                         # unless die_vals would be empty; include only valid readings in raw.
-                        val = _read_temp_c(tf, key, errors, unavailable_paths)
+                        val = _read_temp_c(tf, key, errors)
                         if val is not None:
                             raw[key] = val
                             die_vals.append(val)
@@ -1204,6 +1208,9 @@ class ThermalGuard:
         self._last_ppd_check_ts: Optional[float] = None
         self._last_notify_ts: Optional[float] = None
         self._start_ts = self.clock()
+        self._retry_aux_at = self._start_ts + PMP_AUX_RETRY_S
+        self._seen_groups: set[str] = set()
+        self._missing_groups: set[str] = set()
         self._last_sensors = SensorReading(None, None, None)
 
         self._smc_event_count = 0
@@ -1267,6 +1274,10 @@ class ThermalGuard:
         return TIER_NORMAL
 
     def _below_release_for_tier(self, tier: int, sensors: SensorReading, now: float) -> bool:
+        # An absent optional sensor is fine. Losing an entire group that
+        # previously supplied temperatures is not a cooldown observation.
+        if self._missing_groups:
+            return False
         die = sensors.die_c
         bat = sensors.battery_c
         brd = sensors.board_c
@@ -1578,6 +1589,7 @@ class ThermalGuard:
         if (
             self.tier == TIER_NORMAL
             and self._profile_latched
+            and not self._missing_groups
             and self._profile_restore_after_ts is not None
             and now >= self._profile_restore_after_ts
             and (busy_pct is None or busy_pct < self.cfg.release_max_cpu_busy_pct)
@@ -1667,6 +1679,9 @@ class ThermalGuard:
         """Execute a single telemetry, policy, and state-machine tick."""
         now = self.clock()
         self._sync_journal_watcher()
+        if now >= self._retry_aux_at:
+            self._unavailable_sensor_paths.clear()
+            self._retry_aux_at = now + PMP_AUX_RETRY_S
         reading = (
             sensors
             if sensors is not None
@@ -1675,6 +1690,12 @@ class ThermalGuard:
             )
         )
         self._last_sensors = reading
+        present = {
+            key for key in ("die_c", "battery_c", "board_c")
+            if getattr(reading, key) is not None
+        }
+        self._seen_groups.update(present)
+        self._missing_groups = self._seen_groups - present
 
         if cpu_busy_pct is _UNSET:
             busy_pct = self._sample_cpu_busy()
@@ -1691,6 +1712,10 @@ class ThermalGuard:
         triggered = self._highest_triggered_tier(reading, now)
 
         if triggered > self.tier:
+            # A higher tier may still be debouncing, but the current
+            # tier's continuous cooldown has already been interrupted.
+            if self.tier > TIER_NORMAL:
+                self._below_release_since[self.tier] = None
             if triggered >= TIER_CRITICAL or self._rebound_bypass_active(now):
                 self.tier = triggered
                 self._apply_tier_transition(
@@ -1811,6 +1836,7 @@ class ThermalGuard:
                 "board_c": self._last_sensors.board_c,
                 "raw": dict(sorted(self._last_sensors.raw.items())),
                 "errors": list(self._last_sensors.errors),
+                "missing_groups": sorted(self._missing_groups),
             },
             "active_caps_khz": dict(sorted(self.active_caps.items())),
             "active_profile": self.active_profile,
@@ -1833,6 +1859,7 @@ class ThermalGuard:
     def _status_signature(status: dict) -> tuple:
         return (
             status["tier"],
+            tuple(status["sensors"]["missing_groups"]),
             tuple(sorted(status["active_caps_khz"].items())),
             status["active_profile"],
             status["saved_profile"],
