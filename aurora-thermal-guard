@@ -782,6 +782,16 @@ class JournalWatcher:
                 self._stop_event.wait(2.0)
 
 
+@dataclass
+class _ProfileCall:
+    proc: subprocess.Popen[bytes]
+    setting: bool
+    deadline: float
+    observed: Optional[str]
+    stale: bool = False
+    cancelled: bool = False
+
+
 class SystemActions:
     """Side-effect boundary for sysfs writes, PPD calls, notifications, and suspend."""
 
@@ -829,6 +839,19 @@ class SystemActions:
         if raw is None:
             return None
         return KERNEL_TO_PPD_PROFILE.get(raw, raw)
+
+    def start_profile_call(self, *, setting: bool) -> Optional[subprocess.Popen[bytes]]:
+        """Only finite reads and fanless demotions. The separate profile hold keeps its own owner."""
+        if self.dry_run or not self._ppd_bin:
+            return None
+        argv = [self._ppd_bin, "set", "balanced"] if setting else [self._ppd_bin, "get"]
+        try:
+            return subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self._warn_rate_limited("ppd-child", "Failed to start profile request: %s", exc)
+            return None
 
     def read_ppd_profile(self) -> Optional[str]:
         if not self._ppd_bin:
@@ -1227,6 +1250,8 @@ class ThermalGuard:
 
         self._emergency_die_since: Optional[float] = None
         self._last_ppd_check_ts: Optional[float] = None
+        self._profile_stop: Optional[threading.Event] = None
+        self._profile_pending: Optional[_ProfileCall] = None
         self._last_notify_ts: Optional[float] = None
         self._start_ts = self.clock()
         self._retry_aux_at = self._start_ts + PMP_AUX_RETRY_S
@@ -1370,6 +1395,117 @@ class ThermalGuard:
                 self.sysfs_writes += 1
                 # Recheck after changing the profile, even on this same tick.
                 self._last_cap_verify_ts.pop(name, None)
+
+    def _profile_stopping(self) -> bool:
+        return self._profile_stop is not None and self._profile_stop.is_set()
+
+    def _profile_result(self, *, cancel: bool = False) -> Optional[tuple[bool, bytes]]:
+        """Poll the single finite child. An expired child must drain before another can start."""
+        call = self._profile_pending
+        if call is None:
+            return False, b""
+        if not call.cancelled and (cancel or self.clock() >= call.deadline):
+            if cancel or call.proc.poll() is None:
+                call.cancelled = True
+                try:
+                    call.proc.kill()
+                except OSError as exc:
+                    LOG.warning("Profile helper cancellation failed: %s", exc)
+        timeout = 0.01
+        remaining = call.deadline - self.clock()
+        if not call.cancelled and remaining > 0:
+            timeout = min(timeout, remaining)
+        try:
+            output, _ = call.proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if not call.cancelled and self.clock() >= call.deadline:
+                return self._profile_result(cancel=True)
+            return None
+        except OSError as exc:
+            LOG.warning("Profile helper communication failed: %s", exc)
+            if call.proc.poll() is None:
+                return None
+            output = b""
+            call.cancelled = True
+        self._profile_pending = None
+        return not call.cancelled and call.proc.returncode == 0, output
+
+    def _begin_profile_call(self, setting: bool, observed: Optional[str]) -> None:
+        if self._profile_stopping() or self._profile_pending is not None:
+            return
+        proc = self.actions.start_profile_call(setting=setting)
+        if proc is not None:
+            self._profile_pending = _ProfileCall(
+                proc, setting, self.clock() + (5.0 if setting else 3.0), observed
+            )
+
+    def _service_profile(self, now: float, force: bool) -> Optional[str]:
+        """Advance a get or demotion on the sampling thread. Never queue a second request."""
+        observed = self.actions.read_sysfs_profile()
+        active = observed or self.active_profile
+        call = self._profile_pending
+        if self._profile_stopping():
+            return active
+        if call is None and (
+            force or self._last_ppd_check_ts is None
+            or now - self._last_ppd_check_ts >= self.cfg.profile_check_interval_s
+            or observed == "performance"
+        ):
+            self._last_ppd_check_ts = now
+            self._begin_profile_call(False, observed)
+            call = self._profile_pending
+
+        if call is not None and not call.setting:
+            if observed != call.observed:
+                call.stale = True
+            result = self._profile_result()
+            if result is None:
+                return active
+            observed = self.actions.read_sysfs_profile()
+            active = observed or self.active_profile
+            if observed != call.observed:
+                call.stale = True
+            ok, output = result
+            if ok and not call.stale:
+                reply = output.strip()
+                if reply == b"performance":
+                    active = "performance"
+                elif observed is None and reply in (b"balanced", b"power-saver"):
+                    active = reply.decode("ascii")
+            elif call.stale:
+                self._last_ppd_check_ts = None
+                # A previous observation cannot authorize a write after losing the current sensor.
+                if observed is None:
+                    return None
+            call = None
+
+        if call is None:
+            if not (active == "performance" and self.cfg.disallow_performance_on_fanless
+                    and (self.device.is_fanless_mac or self.cfg.mode == "always")
+                    and self._can_retry_profile(now) and not self._profile_stopping()):
+                return active
+            self._begin_profile_call(True, observed)
+
+        # Only a completed, successful demotion can authorize a subsequent hold.
+        result = self._profile_result()
+        if result is None:
+            return active
+        if result[0]:
+            self.performance_demotions += 1
+            self.profile_writes += 1
+            self._last_profile_fail_ts = None
+            return self.actions.read_sysfs_profile() or "balanced"
+        self._last_profile_fail_ts = now
+        return active
+
+    def _loop_wait(self) -> float:
+        interval = self.poll_interval()
+        call = self._profile_pending
+        if call is not None and not call.cancelled:
+            remaining = call.deadline - self.clock()
+            if remaining > 0:
+                return min(interval, remaining)
+        return interval
 
     def _poll_profile(self, now: float, *, force_ppd: bool = False) -> Optional[str]:
         sysfs_prof = self.actions.read_sysfs_profile()
@@ -1765,8 +1901,12 @@ class ThermalGuard:
                 self._check_emergency_suspend(now, reading)
 
         # Read and guard active power profile.
-        current_profile = self._poll_profile(now, force_ppd=force_ppd)
-        current_profile = self._enforce_performance_guard(current_profile, now)
+        if self._profile_stop is not None:
+            current_profile = self._service_profile(now, force_ppd)
+        else:
+            current_profile = self._poll_profile(now, force_ppd=force_ppd)
+            current_profile = self._enforce_performance_guard(current_profile, now)
+        profile_pending = self._profile_pending is not None or self._profile_stopping()
         self.active_profile = current_profile
 
         old_tier = self.tier
@@ -1825,7 +1965,7 @@ class ThermalGuard:
                             and busy_pct is not None
                             and busy_pct >= self.cfg.release_max_cpu_busy_pct
                         )
-                        if not load_blocks_release:
+                        if not load_blocks_release and not profile_pending:
                             self.tier -= 1
                             self._apply_tier_transition(
                                 old_tier, self.tier, reading, current_profile, now
@@ -1834,10 +1974,14 @@ class ThermalGuard:
                     self._below_release_since[self.tier] = None
 
         # Enforce profile policy (HoldProfile primary or legacy set mode).
-        self._manage_profile_enforcement(now, busy_pct)
+        if not profile_pending and (
+            self._profile_stop is None or current_profile in ("balanced", "power-saver", "performance")
+        ):
+            self._manage_profile_enforcement(now, busy_pct)
         # A failed request can time out after the provider has changed policy.
         if protect_now and (
             self.profile_writes != profile_writes or self._last_profile_fail_ts == now
+            or (self._profile_pending is not None and self._profile_pending.setting)
         ):
             self._last_cap_verify_ts.clear()
 
@@ -1961,8 +2105,12 @@ class ThermalGuard:
 
     def cleanup(self) -> None:
         if self._cleaned_up:
+            if self._profile_pending is not None:
+                self._profile_result(cancel=True)
             return
         self._cleaned_up = True
+        if self._profile_pending is not None and self._profile_result(cancel=True) is None:
+            LOG.warning("Profile helper did not drain before cleanup")
         if self.journal_watcher is not None:
             self.journal_watcher.stop()
         if self.active_caps:
@@ -2011,6 +2159,8 @@ class ThermalGuard:
             )
             self.journal_watcher.start()
 
+        if self.cfg.profile_method == "hold" and not self.dry_run:
+            self._profile_stop = stop_event
         atexit.register(self.cleanup)
         try:
             first = True
@@ -2030,7 +2180,7 @@ class ThermalGuard:
                         last_sig = sig
                         last_status_write_ts = now
                 first = False
-                stop_event.wait(self.poll_interval())
+                stop_event.wait(self._loop_wait())
         finally:
             self.cleanup()
             self._write_status(self.build_status())
