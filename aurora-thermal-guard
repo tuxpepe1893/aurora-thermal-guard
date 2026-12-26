@@ -1196,6 +1196,7 @@ class ThermalGuard:
 
         self.tier: int = TIER_NORMAL
         self.active_caps: dict[str, int] = {}
+        self._external_caps: set[str] = set()
         self.active_profile: Optional[str] = None
         self.saved_profile: Optional[str] = None
         self.performance_demotions: int = 0
@@ -1345,6 +1346,30 @@ class ThermalGuard:
         if tier == TIER_WARM:
             return self.cfg.tier1_hold_s
         return 0.0
+
+    def _prime_urgent_caps(self, tier: int, now: float) -> None:
+        """Tighten new limits before a potentially blocking profile operation."""
+        caps = compute_target_caps(tier, self.policies, self.cfg)
+        for name, khz in caps.items():
+            if (
+                self.active_caps.get(name) == khz
+                and now - self._last_cap_verify_ts.get(name, float("-inf"))
+                < self.cfg.cap_verify_interval_s
+            ):
+                continue
+            policy = self._policy_map[name]
+            current = self.actions.read_scaling_max_freq(policy)
+            if current is not None and policy.min_freq <= current <= khz:
+                # Do not claim or later release another component's limit.
+                if name not in self.active_caps:
+                    self._external_caps.add(name)
+                continue
+            if self.actions.write_scaling_max_freq(policy, khz):
+                self._external_caps.discard(name)
+                self.active_caps[name] = khz
+                self.sysfs_writes += 1
+                # Recheck after changing the profile, even on this same tick.
+                self._last_cap_verify_ts.pop(name, None)
 
     def _poll_profile(self, now: float, *, force_ppd: bool = False) -> Optional[str]:
         sysfs_prof = self.actions.read_sysfs_profile()
@@ -1580,6 +1605,7 @@ class ThermalGuard:
                 self._profile_restore_after_ts = now + self.cfg.profile_restore_cooldown_s
 
     def _release_all_caps(self) -> None:
+        self._external_caps.clear()
         if not self.active_caps:
             return
         for pol_name in list(self.active_caps):
@@ -1728,13 +1754,22 @@ class ThermalGuard:
             busy_pct = cpu_busy_pct  # type: ignore[assignment]
         self.last_cpu_busy_pct = busy_pct
 
+        # Profile queries and demotions can time out. Do not let them
+        # postpone a newly required cap or an emergency action already due.
+        triggered = self._highest_triggered_tier(reading, now)
+        profile_writes = self.profile_writes
+        protect_now = not self.dry_run and triggered >= TIER_CRITICAL
+        if protect_now:
+            self._prime_urgent_caps(max(self.tier, triggered), now)
+            if triggered == TIER_EMERGENCY:
+                self._check_emergency_suspend(now, reading)
+
         # Read and guard active power profile.
         current_profile = self._poll_profile(now, force_ppd=force_ppd)
         current_profile = self._enforce_performance_guard(current_profile, now)
         self.active_profile = current_profile
 
         old_tier = self.tier
-        triggered = self._highest_triggered_tier(reading, now)
 
         if triggered > self.tier:
             # A higher tier may still be debouncing, but the current
@@ -1800,6 +1835,8 @@ class ThermalGuard:
 
         # Enforce profile policy (HoldProfile primary or legacy set mode).
         self._manage_profile_enforcement(now, busy_pct)
+        if protect_now and self.profile_writes != profile_writes:
+            self._last_cap_verify_ts.clear()
 
         if self.tier >= TIER_WARM:
             caps = compute_target_caps(self.tier, self.policies, self.cfg)
@@ -1808,6 +1845,11 @@ class ThermalGuard:
                 if pol is None:
                     continue
                 if self.active_caps.get(pol_name) != khz:
+                    if pol_name in self._external_caps:
+                        current = self.actions.read_scaling_max_freq(pol)
+                        if current is not None and pol.min_freq <= current <= khz:
+                            continue
+                        self._external_caps.discard(pol_name)
                     if self.actions.write_scaling_max_freq(pol, khz):
                         self.active_caps[pol_name] = khz
                         self._last_cap_verify_ts[pol_name] = now
@@ -1832,10 +1874,10 @@ class ThermalGuard:
         if self.tier >= TIER_CRITICAL:
             self._maybe_notify(now, self.tier, reading)
 
-        if self.tier == TIER_EMERGENCY:
-            self._check_emergency_suspend(now, reading)
-        else:
+        if self.tier != TIER_EMERGENCY:
             self._emergency_die_since = None
+        elif not protect_now or triggered != TIER_EMERGENCY:
+            self._check_emergency_suspend(now, reading)
 
         return self.build_status()
 
