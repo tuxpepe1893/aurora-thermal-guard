@@ -531,6 +531,9 @@ def test_edge_triggered_cap_writes_and_readback_verification(tmp_path: Path):
     guard.step(sensors=atg.SensorReading(84.0, 35.0, 40.0))
     assert guard.tier == atg.TIER_WARM
     assert actions.cap_writes == [("policy0", 3300000)]
+    # Verify ownership once before writing. Steady polling stays edge triggered.
+    assert actions.cap_reads == ["policy0"]
+    actions.cap_reads.clear()
 
     # 20 steady ticks over 4.0s (< cap_verify_interval_s): zero extra writes or reads.
     for _ in range(20):
@@ -835,8 +838,19 @@ def test_cooperative_release_with_power_budget(tmp_path: Path):
     assert ("policy1", 2496000) in actions.cap_writes
     assert actions.releases == []
 
-    # Missing / malformed JSON falls back to release_scaling_max_freq.
+    # A malformed budget must not lift the known lower ceiling from the first run.
     pb_file.write_text("{not valid json", encoding="utf-8")
+    inherited = atg.ThermalGuard(
+        cfg, paths=paths, actions=actions, clock=clock, policies=policies
+    )
+    inherited.step(sensors=atg.SensorReading(84.0, 35.0, 40.0), cpu_busy_pct=20.0)
+    assert actions.current_caps["policy0"] == 3300000
+    inherited.cleanup()
+    assert actions.current_caps["policy0"] == 3468000
+    assert actions.releases == []
+
+    # With no external cap, missing / malformed JSON retains the original fallback.
+    actions.current_caps.clear()
     guard2 = atg.ThermalGuard(
         cfg, paths=paths, actions=actions, clock=clock, policies=policies
     )
