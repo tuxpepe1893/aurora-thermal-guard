@@ -456,6 +456,7 @@ class SensorReading:
     board_c: Optional[float]
     raw: dict[str, float] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    primary: set[str] = field(default_factory=set)
 
 
 def _read_temp_c(
@@ -495,6 +496,9 @@ def read_sensors(
     raw: dict[str, float] = {}
     errors: list[str] = []
 
+    # Track successful primary sources by role, independent of sysfs numbering.
+    primary: set[str] = set()
+
     # Thermal zones
     if paths.thermal_dir.is_dir():
         for tz in sorted(paths.thermal_dir.iterdir()):
@@ -508,12 +512,14 @@ def read_sensors(
                 val = _read_temp_c(tz / "temp", key, errors)
                 if val is not None:
                     raw[key] = val
+                    primary.add(f"tz:{tz_type}")
                     die_vals.append(val)
             elif tz_type in BATTERY_THERMAL_ZONE_TYPES:
                 key = f"tz:{tz.name}:{tz_type}"
                 val = _read_temp_c(tz / "temp", key, errors)
                 if val is not None:
                     raw[key] = val
+                    primary.add(f"tz:{tz_type}")
                     battery_vals.append(val)
 
     # Hwmon devices
@@ -535,21 +541,34 @@ def read_sensors(
                 if name == "apple_pmp":
                     # Only optional per-cluster channels may be power-gated.
                     # Always retry the aggregate and primary sensor paths.
-                    optional = label != "PMP aggregate die hotspot"
+                    # The PMP ABI also identifies the aggregate as temp1.
+                    optional = base != "temp1" and label != "PMP aggregate die hotspot"
+                    # Retry a gated record immediately if either aggregate
+                    # was unavailable. Otherwise the 30 s cache may hide
+                    # its return while the aggregate is missing.
+                    if optional and unavailable_paths is not None and (
+                        "tz:apple-pmp-die" not in primary
+                        or "hwmon:apple_pmp:aggregate" not in primary
+                    ):
+                        unavailable_paths.discard(tf)
                     val = _read_temp_c(tf, key, errors, unavailable_paths if optional else None)
                     if val is not None:
                         raw[key] = val
+                        if not optional:
+                            primary.add("hwmon:apple_pmp:aggregate")
                         die_vals.append(val)
                 elif name == "macsmc_hwmon":
                     if label == BATTERY_HOTSPOT_LABEL:
                         val = _read_temp_c(tf, key, errors)
                         if val is not None:
                             raw[key] = val
+                            primary.add(key)
                             battery_vals.append(val)
                     elif label in BOARD_SENSOR_LABELS:
                         val = _read_temp_c(tf, key, errors)
                         if val is not None:
                             raw[key] = val
+                            primary.add(key)
                             board_vals.append(val)
                     elif label.startswith("SoC die"):
                         # Keep diagnostic visibility without duplicating die zone unnecessarily
@@ -565,6 +584,7 @@ def read_sensors(
         board_c=max(board_vals) if board_vals else None,
         raw=raw,
         errors=errors,
+        primary=primary,
     )
 
 
@@ -1211,6 +1231,8 @@ class ThermalGuard:
         self._retry_aux_at = self._start_ts + PMP_AUX_RETRY_S
         self._seen_groups: set[str] = set()
         self._missing_groups: set[str] = set()
+        self._seen_primary: set[str] = set()
+        self._missing_primary: set[str] = set()
         self._last_sensors = SensorReading(None, None, None)
 
         self._smc_event_count = 0
@@ -1274,9 +1296,9 @@ class ThermalGuard:
         return TIER_NORMAL
 
     def _below_release_for_tier(self, tier: int, sensors: SensorReading, now: float) -> bool:
-        # An absent optional sensor is fine. Losing an entire group that
-        # previously supplied temperatures is not a cooldown observation.
-        if self._missing_groups:
+        # A cooler sibling cannot establish cooldown for a missing primary.
+        # Per-cluster PMP and per-key SMC channels can be power-gated.
+        if self._missing_groups or self._missing_primary:
             return False
         die = sensors.die_c
         bat = sensors.battery_c
@@ -1590,6 +1612,7 @@ class ThermalGuard:
             self.tier == TIER_NORMAL
             and self._profile_latched
             and not self._missing_groups
+            and not self._missing_primary
             and self._profile_restore_after_ts is not None
             and now >= self._profile_restore_after_ts
             and (busy_pct is None or busy_pct < self.cfg.release_max_cpu_busy_pct)
@@ -1696,6 +1719,8 @@ class ThermalGuard:
         }
         self._seen_groups.update(present)
         self._missing_groups = self._seen_groups - present
+        self._seen_primary.update(reading.primary)
+        self._missing_primary = self._seen_primary - reading.primary
 
         if cpu_busy_pct is _UNSET:
             busy_pct = self._sample_cpu_busy()
@@ -1837,6 +1862,7 @@ class ThermalGuard:
                 "raw": dict(sorted(self._last_sensors.raw.items())),
                 "errors": list(self._last_sensors.errors),
                 "missing_groups": sorted(self._missing_groups),
+                "missing_primary": sorted(self._missing_primary),
             },
             "active_caps_khz": dict(sorted(self.active_caps.items())),
             "active_profile": self.active_profile,
@@ -1860,6 +1886,7 @@ class ThermalGuard:
         return (
             status["tier"],
             tuple(status["sensors"]["missing_groups"]),
+            tuple(status["sensors"]["missing_primary"]),
             tuple(sorted(status["active_caps_khz"].items())),
             status["active_profile"],
             status["saved_profile"],
