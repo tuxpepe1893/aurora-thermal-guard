@@ -1835,7 +1835,10 @@ class ThermalGuard:
 
         # Enforce profile policy (HoldProfile primary or legacy set mode).
         self._manage_profile_enforcement(now, busy_pct)
-        if protect_now and self.profile_writes != profile_writes:
+        # A failed request can time out after the provider has changed policy.
+        if protect_now and (
+            self.profile_writes != profile_writes or self._last_profile_fail_ts == now
+        ):
             self._last_cap_verify_ts.clear()
 
         if self.tier >= TIER_WARM:
