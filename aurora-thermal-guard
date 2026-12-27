@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_CONFIG_PATH = "/etc/aurora/thermal-guard.conf"
 DEFAULT_STATUS_PATH = "/run/aurora-thermal-guard/status.json"
 DEFAULT_POWER_BUDGET_STATUS_PATH = "/run/aurora-power-budget/status.json"
@@ -1408,7 +1408,7 @@ class ThermalGuard:
         # Read the budget before observing the policy so the remaining window
         # between observing a limit and updating it stays as small as possible.
         relaxing = previous is not None and khz > previous
-        ceiling = self._release_ceiling(policy) if relaxing else None
+        budget = self._read_power_budget_cap(policy) if relaxing else None
         current = previous if self.dry_run else self._observed_limit(policy)
         if current is None:
             # An unavailable read cannot justify relaxing an existing limit.
@@ -1423,7 +1423,12 @@ class ThermalGuard:
                 return
             if current < policy.max_freq:
                 self._displaced_caps[name] = current
+            else:
+                # A separate writer dropped the shared userspace request.
+                # Do not restore its old limit after our next write.
+                self._displaced_caps.pop(name, None)
 
+        ceiling = self._release_ceiling(policy, budget) if relaxing else None
         target = min(ceiling, khz) if ceiling is not None else khz
         if current != target:
             if not self.actions.write_scaling_max_freq(policy, target):
@@ -1673,15 +1678,15 @@ class ThermalGuard:
 
         return min(candidates) if candidates else None
 
-    def _release_ceiling(self, policy: CpuPolicy) -> Optional[int]:
-        values = (self._displaced_caps.get(policy.name), self._read_power_budget_cap(policy))
+    def _release_ceiling(self, policy: CpuPolicy, budget: Optional[int]) -> Optional[int]:
+        values = (self._displaced_caps.get(policy.name), budget)
         return min((v for v in values if v is not None), default=None)
 
     def _release_policy(self, policy: CpuPolicy) -> bool:
         previous = self.active_caps.get(policy.name)
         if previous is None:
             return True
-        ceiling = self._release_ceiling(policy)
+        ceiling = self._release_ceiling(policy, self._read_power_budget_cap(policy))
         if not self.dry_run:
             current = self._observed_limit(policy)
             if current is None:
@@ -1957,6 +1962,11 @@ class ThermalGuard:
         # Profile queries and demotions can time out. Do not let them
         # postpone a newly required cap or an emergency action already due.
         triggered = self._highest_triggered_tier(reading, now)
+        # Another userspace writer can release scaling_max_freq without a
+        # profile change. Check each hot sample, including retained tiers
+        # during cooldown. A verified, unchanged limit needs no new write.
+        if not self.dry_run and max(self.tier, triggered) >= TIER_HOT:
+            self._last_cap_verify_ts.clear()
         profile_writes = self.profile_writes
         previous_profile = self.active_profile
         protect_now = not self.dry_run and triggered >= TIER_CRITICAL

@@ -25,12 +25,13 @@ On `apple,j715` / `apple,t8132` running kernel `7.4.0-95.fc45.aurora.sprr.aarch6
 - **Polling:** `1.0 s` in `NORMAL`, `0.5 s` in Tier >= 1.
 - **Escalation vs. Release:** Jumps immediately **up** to `CRITICAL`/`EMERGENCY` (and during the `rebound_bypass_s` window after a recent `WARM → NORMAL` release); debounces `WARM` (`2.0 s`) and `HOT` (`1.0 s`) entries to ignore transient spikes. Steps **down** one tier at a time after release thresholds remain satisfied for the hold duration, keeping `WARM` active while CPU busy >= `release_max_cpu_busy_pct` (`65%`).
 - **Kernel Log Watcher:** Background thread tailing `journalctl -k -f -n 0 -o cat` matching `SMC Thermal pressure initiated Sleep` and `systemctl: sleep OS (1)` using `smc_event_cooldown_s`.
-- **Zero-Conflict PPD & `aurora-power-budget` Cooperation:**
+- **Power profiles and CPU limits**
   - Never writes `/sys/class/platform-profile/.../profile` directly; all profile changes go through `powerprofilesctl`.
   - Default `profile_method = hold` enforces `power-saver` via PPD native `HoldProfile` (`powerprofilesctl launch`), keeping it latched through `WARM` and for `profile_restore_cooldown_s` (`30 s`) in `NORMAL` while load settles. Releasing only drops the hold (never forces `balanced`), preserving underlying battery `power-saver`. Detects and re-acquires stale holds if another client (`battery-profile.py`, user) calls `powerprofilesctl set`. Demotes `performance` to `balanced` before holding.
-  - Edge-triggered `scaling_max_freq` writes: never writes in `NORMAL`, writes once on tier cap change, and verifies on `cap_verify_interval_s` (`5 s`) only re-writing if `cur > target` (never lifting a lower kernel or `aurora-power-budget` cap).
-  - Cooperative release: checks `/run/aurora-power-budget/status.json` (`caps_khz` when `capping: true` and `gpu_headroom.caps_khz` when `state == "capping"`) and releases to `min(candidates)` instead of unbounded when `aurora-power-budget` is capping.
-  - Skips dead `ENODATA` sensor channels after first observation and throttles `status.json` writes to semantic changes or `status_write_interval_s` (`5 s`).
+  - The daemon keeps sampling while a profile query or performance demotion is pending. It applies urgent caps before starting those requests.
+  - At `HOT` or above the guard checks `scaling_max_freq` each sample, including during cooldown. Another writer can remove a cap without changing the power profile. Unchanged limits require no new writes. Steady `WARM` operation uses `cap_verify_interval_s` (`5 s`).
+  - During release it checks the last displaced limit and both CPU and GPU headroom limits in `/run/aurora-power-budget/status.json`. It leaves a changed observed limit alone. Linux exposes the effective maximum, so the guard cannot identify writers with identical limits or see a request hidden under a tighter kernel ceiling.
+- **Sensor recovery** The guard retries primary readings every sample. If an SMC zone fails, its hwmon mirror can still trigger protection. A missing previously seen primary blocks cooldown. Unavailable auxiliary PMP channels are retried after 30 seconds or sooner when an aggregate fails. Status updates follow semantic changes and the `status_write_interval_s` heartbeat (`5 s`).
 
 | Tier | Name | Trigger (OR) | Release (AND) + Hold | P-core Cap (M4 J715) | E-core Cap (M4 J715) | Profile & Actions |
 |---:|---|---|---|---|---|---|
