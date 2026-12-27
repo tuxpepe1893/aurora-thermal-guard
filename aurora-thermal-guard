@@ -557,6 +557,17 @@ def read_sensors(
                         if not optional:
                             primary.add("hwmon:apple_pmp:aggregate")
                         die_vals.append(val)
+                elif name in ("macsmc_soc_die", "macsmc_battery") and base == "temp1":
+                    # A second read of the same temperature through the hwmon
+                    # mirror can recover a hot sample. Preserve the original
+                    # zone's missing state and never use a battery ambient input.
+                    die = name == "macsmc_soc_die"
+                    zone = "tz:macsmc_soc_die" if die else "tz:macsmc-battery"
+                    if zone not in primary:
+                        val = _read_temp_c(tf, key, errors)
+                        if val is not None:
+                            raw[key] = val
+                            (die_vals if die else battery_vals).append(val)
                 elif name == "macsmc_hwmon":
                     if label == BATTERY_HOTSPOT_LABEL:
                         val = _read_temp_c(tf, key, errors)
