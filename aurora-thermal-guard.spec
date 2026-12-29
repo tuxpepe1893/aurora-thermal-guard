@@ -1,5 +1,5 @@
 Name:           aurora-thermal-guard
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        Active thermal protection daemon for fanless Apple Silicon Macs
 License:        MIT
@@ -11,6 +11,7 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  python3-devel
 BuildRequires:  python3-pytest
 Requires:       python3
+%{?systemd_requires}
 
 %description
 Active thermal protection daemon for fanless Apple Silicon Macs (such as
@@ -35,7 +36,7 @@ install -d %{buildroot}%{_bindir}
 ln -s ../libexec/aurora/aurora-thermal-guard %{buildroot}%{_bindir}/aurora-thermal-guard
 install -D -p -m 0644 thermal-guard.conf %{buildroot}%{_sysconfdir}/aurora/thermal-guard.conf
 install -D -p -m 0644 aurora-thermal-guard.service %{buildroot}%{_unitdir}/aurora-thermal-guard.service
-install -D -p -m 0644 90-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/90-aurora-thermal-guard.preset
+install -D -p -m 0644 80-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/80-aurora-thermal-guard.preset
 
 %post
 %systemd_post aurora-thermal-guard.service
@@ -49,13 +50,21 @@ install -D -p -m 0644 90-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/9
 %files
 %license LICENSE
 %doc README.md
+%dir %{_libexecdir}/aurora
 %{_libexecdir}/aurora/aurora-thermal-guard
 %{_bindir}/aurora-thermal-guard
+%dir %{_sysconfdir}/aurora
 %config(noreplace) %{_sysconfdir}/aurora/thermal-guard.conf
 %{_unitdir}/aurora-thermal-guard.service
-%{_presetdir}/90-aurora-thermal-guard.preset
+%{_presetdir}/80-aurora-thermal-guard.preset
 
 %changelog
+* Tue Dec 29 2026 David Tal <95068538+tuxpepe1893@users.noreply.github.com> - 0.2.2-1
+- Match explicit fanless Apple Silicon Device Tree compatible strings in auto
+  mode while retaining the fan-sensor safety check.
+- Rename systemd preset to 80-aurora-thermal-guard.preset, declare directory
+  ownership for /usr/libexec/aurora and /etc/aurora, and add %%{?systemd_requires}.
+
 * Sun Dec 27 2026 J715 integration - 0.2.1-1
 - Sample thermal limits during power-profile requests and handle missing
   primary temperature channels and conditional SMC mirrors.

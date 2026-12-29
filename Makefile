@@ -1,6 +1,6 @@
 PREFIX ?= /usr
 DESTDIR ?=
-VERSION := 0.2.1
+VERSION := 0.2.2
 PKGNAME := aurora-thermal-guard
 
 LIBEXECDIR := $(PREFIX)/libexec/aurora
@@ -20,13 +20,13 @@ install:
 	ln -sf ../libexec/aurora/aurora-thermal-guard $(DESTDIR)$(BINDIR)/aurora-thermal-guard
 	install -D -p -m 0644 thermal-guard.conf $(DESTDIR)$(ETCDIR)/thermal-guard.conf
 	install -D -p -m 0644 aurora-thermal-guard.service $(DESTDIR)$(UNITDIR)/aurora-thermal-guard.service
-	install -D -p -m 0644 90-aurora-thermal-guard.preset $(DESTDIR)$(PRESETDIR)/90-aurora-thermal-guard.preset
+	install -D -p -m 0644 80-aurora-thermal-guard.preset $(DESTDIR)$(PRESETDIR)/80-aurora-thermal-guard.preset
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/aurora-thermal-guard
 	rm -f $(DESTDIR)$(LIBEXECDIR)/aurora-thermal-guard
 	rm -f $(DESTDIR)$(UNITDIR)/aurora-thermal-guard.service
-	rm -f $(DESTDIR)$(PRESETDIR)/90-aurora-thermal-guard.preset
+	rm -f $(DESTDIR)$(PRESETDIR)/80-aurora-thermal-guard.preset
 	@echo "Note: $(DESTDIR)$(ETCDIR)/thermal-guard.conf left in place (remove manually if desired)."
 
 test:

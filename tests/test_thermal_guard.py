@@ -257,6 +257,58 @@ def _m4_policies(tmp_path: Path):
 
 # --- Device Detection Tests ---
 
+@pytest.mark.parametrize(
+    "compat,soc,model",
+    [
+        ("apple,j313", "apple,t8103", "Apple MacBook Air (M1, 2020)"),
+        ("apple,j413", "apple,t8112", "Apple MacBook Air (13-inch, M2, 2022)"),
+        ("apple,j415", "apple,t8112", "Apple MacBook Air (15-inch, M2, 2023)"),
+        ("apple,j613", "apple,t8122", "Apple MacBook Air (13-inch, M3, 2024)"),
+        ("apple,j615", "apple,t8122", "Apple MacBook Air (15-inch, M3, 2024)"),
+        ("apple,j700", "apple,t8140", "Apple MacBook Neo (A18 Pro, 2026)"),
+        ("apple,j713", "apple,t8132", "Apple MacBook Air (13-inch, M4, 2025)"),
+        ("apple,j715", "apple,t8132", "Apple MacBook Air (15-inch, M4, 2025)"),
+        ("apple,j813", "apple,t8142", "Apple MacBook Air (13-inch, M5, 2026)"),
+        ("apple,j815", "apple,t8142", "Apple MacBook Air (15-inch, M5, 2026)"),
+    ],
+)
+def test_detect_all_fanless_apple_compatibles(
+    tmp_path: Path, compat: str, soc: str, model: str
+):
+    assert compat in atg.FANLESS_APPLE_COMPATIBLES
+    raw = f"{compat}\x00{soc}\x00apple,arm-platform\x00".encode("utf-8")
+    paths = _make_fake_sysfs(
+        tmp_path,
+        model=model,
+        compatible=raw,
+        with_fan=False,
+        with_system_battery=False,
+    )
+    dev = atg.detect_device(paths)
+    assert dev.is_apple_silicon is True
+    assert dev.fan_count == 0
+    assert dev.is_fanless_mac is True
+    active, reason = atg.should_activate("auto", dev)
+    assert active is True
+    assert compat in reason
+
+
+def test_fanless_allowlist_matches_tested_set():
+    expected = {
+        "apple,j313",
+        "apple,j413",
+        "apple,j415",
+        "apple,j613",
+        "apple,j615",
+        "apple,j700",
+        "apple,j713",
+        "apple,j715",
+        "apple,j813",
+        "apple,j815",
+    }
+    assert atg.FANLESS_APPLE_COMPATIBLES == expected
+
+
 def test_detect_fanless_macbook_air(tmp_path: Path):
     paths = _make_fake_sysfs(tmp_path)
     dev = atg.detect_device(paths)
@@ -266,6 +318,74 @@ def test_detect_fanless_macbook_air(tmp_path: Path):
     assert dev.is_fanless_mac is True
     active, _ = atg.should_activate("auto", dev)
     assert active is True
+
+
+def test_detect_fanless_air_with_simulated_fan_stays_inactive(tmp_path: Path):
+    paths = _make_fake_sysfs(
+        tmp_path,
+        model="Apple MacBook Air (15-inch, M4, 2025)",
+        compatible=b"apple,j715\x00apple,t8132\x00apple,arm-platform\x00",
+        with_fan=True,
+        with_system_battery=True,
+    )
+    dev = atg.detect_device(paths)
+    assert dev.is_apple_silicon is True
+    assert dev.fan_count == 1
+    assert dev.is_fanless_mac is False
+    active, reason = atg.should_activate("auto", dev)
+    assert active is False
+    assert "fan" in reason.lower()
+
+
+@pytest.mark.parametrize(
+    "compat,soc,model",
+    [
+        ("apple,j293", "apple,t8103", "Apple MacBook Pro (13-inch, M1, 2020)"),
+        ("apple,j314s", "apple,t6000", "Apple MacBook Pro (14-inch, M1 Pro, 2021)"),
+        ("apple,j316c", "apple,t6001", "Apple MacBook Pro (16-inch, M1 Max, 2021)"),
+        ("apple,j414s", "apple,t6020", "Apple MacBook Pro (14-inch, M2 Pro, 2023)"),
+        ("apple,j493", "apple,t8112", "Apple MacBook Pro (13-inch, M2, 2022)"),
+        ("apple,j504", "apple,t8122", "Apple MacBook Pro (14-inch, M3, 2023)"),
+        ("apple,j604", "apple,t8132", "Apple MacBook Pro (14-inch, M4, 2024)"),
+        ("apple,j614s", "apple,t6040", "Apple MacBook Pro (14-inch, M4 Pro)"),
+        ("apple,j704", "apple,t8142", "Apple MacBook Pro (14-inch, M5, 2025)"),
+        ("apple,j804", "apple,t8152", "Apple MacBook Pro (14-inch, M6)"),
+    ],
+)
+def test_detect_macbook_pro_without_fan_sensors_stays_inactive(
+    tmp_path: Path, compat: str, soc: str, model: str
+):
+    """Fan-cooled MacBook Pros must stay inactive even before macsmc-hwmon probes."""
+    raw = f"{compat}\x00{soc}\x00apple,arm-platform\x00".encode("utf-8")
+    paths = _make_fake_sysfs(
+        tmp_path,
+        model=model,
+        compatible=raw,
+        with_fan=False,
+        with_system_battery=True,
+    )
+    dev = atg.detect_device(paths)
+    assert dev.is_apple_silicon is True
+    assert dev.fan_count == 0
+    assert dev.has_system_battery is True
+    assert dev.is_fanless_mac is False
+    active, reason = atg.should_activate("auto", dev)
+    assert active is False
+    assert "allowlist" in reason.lower()
+
+
+def test_detect_model_string_alone_cannot_bypass_allowlist(tmp_path: Path):
+    """Model substring or T2 MacBook Air compatible must not activate auto mode."""
+    paths = _make_fake_sysfs(
+        tmp_path,
+        model="Apple T2 MacBookAir9,1 (j230k) MacBook Air",
+        compatible=b"apple,j230k\x00apple,t8012\x00apple,arm-platform\x00",
+        with_fan=False,
+        with_system_battery=True,
+    )
+    dev = atg.detect_device(paths)
+    assert dev.is_fanless_mac is False
+    assert atg.should_activate("auto", dev)[0] is False
 
 
 def test_detect_fan_cooled_macbook_pro(tmp_path: Path):
@@ -312,6 +432,33 @@ def test_detect_non_apple_silicon_and_modes(tmp_path: Path):
     assert atg.should_activate("auto", dev)[0] is False
     assert atg.should_activate("always", dev)[0] is True
     assert atg.should_activate("off", dev)[0] is False
+
+    # Even a matching board compatible without apple,arm-platform stays inactive.
+    no_platform_dir = tmp_path / "no_platform"
+    no_platform_dir.mkdir()
+    non_platform = _make_fake_sysfs(
+        no_platform_dir,
+        model="Spoofed Air",
+        compatible=b"apple,j715\x00",
+        with_fan=False,
+        with_system_battery=True,
+    )
+    dev_np = atg.detect_device(non_platform)
+    assert dev_np.is_apple_silicon is False
+    assert dev_np.is_fanless_mac is False
+    assert atg.should_activate("auto", dev_np)[0] is False
+
+
+def test_shipped_preset_priority_and_default_config(capsys):
+    preset = PROJECT_ROOT / "80-aurora-thermal-guard.preset"
+    assert preset.is_file()
+    assert not (PROJECT_ROOT / "90-aurora-thermal-guard.preset").exists()
+    assert preset.name < "90-default.preset"
+    assert preset.read_text(encoding="utf-8").strip() == "enable aurora-thermal-guard.service"
+
+    default_conf = PROJECT_ROOT / "thermal-guard.conf"
+    assert atg.main(["--config", str(default_conf), "--check-config"]) == 0
+    assert "Configuration OK" in capsys.readouterr().out
 
 
 # --- OPP Snapping Tests (real M4 tables) ---

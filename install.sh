@@ -19,7 +19,7 @@ else
 fi
 
 install -D -p -m 0644 "${SCRIPT_DIR}/aurora-thermal-guard.service" /usr/lib/systemd/system/aurora-thermal-guard.service
-install -D -p -m 0644 "${SCRIPT_DIR}/90-aurora-thermal-guard.preset" /usr/lib/systemd/system-preset/90-aurora-thermal-guard.preset
+install -D -p -m 0644 "${SCRIPT_DIR}/80-aurora-thermal-guard.preset" /usr/lib/systemd/system-preset/80-aurora-thermal-guard.preset
 
 if command -v restorecon >/dev/null 2>&1; then
     restorecon -Rv \
@@ -27,7 +27,7 @@ if command -v restorecon >/dev/null 2>&1; then
         /usr/bin/aurora-thermal-guard \
         /etc/aurora/thermal-guard.conf \
         /usr/lib/systemd/system/aurora-thermal-guard.service \
-        /usr/lib/systemd/system-preset/90-aurora-thermal-guard.preset
+        /usr/lib/systemd/system-preset/80-aurora-thermal-guard.preset
 fi
 
 systemctl daemon-reload

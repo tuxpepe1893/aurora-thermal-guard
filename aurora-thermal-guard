@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 DEFAULT_CONFIG_PATH = "/etc/aurora/thermal-guard.conf"
 DEFAULT_STATUS_PATH = "/run/aurora-thermal-guard/status.json"
 DEFAULT_POWER_BUDGET_STATUS_PATH = "/run/aurora-power-budget/status.json"
@@ -50,6 +50,20 @@ TIER_NAMES = {
 VALID_MODES = ("auto", "always", "off")
 VALID_PROFILE_METHODS = ("hold", "set")
 _UNSET = object()
+
+# Explicit Device Tree root compatible strings for fanless Apple Silicon Macs.
+FANLESS_APPLE_COMPATIBLES = frozenset({
+    "apple,j313",  # MacBook Air (M1, 2020)
+    "apple,j413",  # MacBook Air (13-inch, M2, 2022)
+    "apple,j415",  # MacBook Air (15-inch, M2, 2023)
+    "apple,j613",  # MacBook Air (13-inch, M3, 2024)
+    "apple,j615",  # MacBook Air (15-inch, M3, 2024)
+    "apple,j700",  # MacBook Neo (A18 Pro, 2026)
+    "apple,j713",  # MacBook Air (13-inch, M4, 2025)
+    "apple,j715",  # MacBook Air (15-inch, M4, 2025)
+    "apple,j813",  # MacBook Air (13-inch, M5, 2026)
+    "apple,j815",  # MacBook Air (15-inch, M5, 2026)
+})
 
 BOARD_SENSOR_LABELS = frozenset({
     "Charge Regulator Temp",
@@ -408,22 +422,22 @@ def detect_device(paths: SystemPaths) -> DeviceInfo:
             has_system_battery = True
             break
 
-    is_air = "macbook air" in model.lower()
+    matched_compat = next(
+        (compat for compat in compatible if compat in FANLESS_APPLE_COMPATIBLES),
+        None,
+    )
     if not is_apple:
         is_fanless = False
         reason = "not Apple Silicon (missing apple,arm-platform compatible string)"
     elif fan_count > 0:
         is_fanless = False
         reason = f"active fan(s) detected ({fan_count} fan*_input)"
-    elif is_air:
+    elif matched_compat is not None:
         is_fanless = True
-        reason = f"fanless MacBook Air ({model})"
-    elif has_system_battery:
-        is_fanless = True
-        reason = f"fanless battery-powered Apple Silicon Mac ({model})"
+        reason = f"fanless Apple Silicon Mac ({matched_compat}, {model})"
     else:
         is_fanless = False
-        reason = f"no battery and not a MacBook Air ({model}); assuming desktop Mac"
+        reason = f"not in fanless Device Tree compatible allowlist ({model})"
 
     return DeviceInfo(
         model=model,
