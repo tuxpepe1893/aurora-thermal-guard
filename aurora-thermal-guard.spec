@@ -1,5 +1,5 @@
 Name:           aurora-thermal-guard
-Version:        0.2.2
+Version:        0.2.3
 Release:        1%{?dist}
 Summary:        Active thermal protection daemon for fanless Apple Silicon Macs
 License:        MIT
@@ -8,10 +8,11 @@ Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 BuildArch:      noarch
 
 BuildRequires:  systemd-rpm-macros
-BuildRequires:  python3-devel
+BuildRequires:  python3
+BuildRequires:  python3-rpm-macros
 BuildRequires:  python3-pytest
 Requires:       python3
-%{?systemd_requires}
+%{?systemd_ordering}
 
 %description
 Active thermal protection daemon for fanless Apple Silicon Macs (such as
@@ -59,6 +60,13 @@ install -D -p -m 0644 80-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/8
 %{_presetdir}/80-aurora-thermal-guard.preset
 
 %changelog
+* Tue Dec 29 2026 David Tal <95068538+tuxpepe1893@users.noreply.github.com> - 0.2.3-1
+- Persist applied CPU limits atomically under /run/aurora-thermal-guard/
+  with RuntimeDirectoryPreserve=restart so a restarted daemon recovers and
+  lifts limits left behind after a SIGKILL or OOM kill.
+- Document Performance profile unavailability on supported fanless Macs and
+  switch to %%{?systemd_ordering} with python3 + python3-rpm-macros.
+
 * Tue Dec 29 2026 David Tal <95068538+tuxpepe1893@users.noreply.github.com> - 0.2.2-1
 - Match explicit fanless Apple Silicon Device Tree compatible strings in auto
   mode while retaining the fan-sensor safety check.

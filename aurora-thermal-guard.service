@@ -11,6 +11,7 @@ ExecStart=/usr/libexec/aurora/aurora-thermal-guard
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=aurora-thermal-guard
+RuntimeDirectoryPreserve=restart
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

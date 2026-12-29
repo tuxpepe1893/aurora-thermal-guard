@@ -27,9 +27,10 @@ import threading
 import time
 from typing import Callable, Optional
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 DEFAULT_CONFIG_PATH = "/etc/aurora/thermal-guard.conf"
 DEFAULT_STATUS_PATH = "/run/aurora-thermal-guard/status.json"
+DEFAULT_LIMITS_STATE_FILENAME = "applied-limits.json"
 DEFAULT_POWER_BUDGET_STATUS_PATH = "/run/aurora-power-budget/status.json"
 MAX_FREQ_RELEASE_KHZ = 2147483647
 
@@ -1215,6 +1216,34 @@ def write_status_atomic(status_path: str | Path, payload: dict) -> bool:
         return False
 
 
+def write_limits_state_atomic(state_path: str | Path, payload: dict) -> bool:
+    """Atomically persist applied CPU limit state with 0600 permissions."""
+    dest = Path(state_path)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".applied-limits.", suffix=".tmp", dir=str(dest.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return True
+    except OSError as exc:
+        LOG.debug("Unable to write limits state file %s: %s", dest, exc)
+        return False
+
+
 class ThermalGuard:
     """5-tier thermal protection state machine and control loop."""
 
@@ -1229,6 +1258,7 @@ class ThermalGuard:
         dry_run: bool = False,
         device: Optional[DeviceInfo] = None,
         policies: Optional[list[CpuPolicy]] = None,
+        limits_state_file: Optional[str | Path] = None,
     ) -> None:
         self.cfg = cfg
         self.paths = paths or SystemPaths()
@@ -1236,6 +1266,11 @@ class ThermalGuard:
         self.clock = clock
         self.wall_clock = wall_clock
         self.dry_run = dry_run
+        self._limits_state_path = (
+            Path(limits_state_file)
+            if limits_state_file is not None
+            else Path(cfg.status_file).parent / DEFAULT_LIMITS_STATE_FILENAME
+        )
 
         self.device = device or detect_device(self.paths)
         self.active, self.active_reason = should_activate(cfg.mode, self.device)
@@ -1292,6 +1327,129 @@ class ThermalGuard:
 
         self.journal_watcher: Optional[JournalWatcher] = None
         self._cleaned_up = False
+        if self.active and not self.dry_run:
+            self._recover_persisted_caps()
+
+    def _build_limits_state_payload(
+        self,
+        *,
+        pending_policy: Optional[str] = None,
+        pending_limit_khz: Optional[int] = None,
+        pending_previous_khz: Optional[int] = None,
+    ) -> dict[str, dict[str, Optional[int]]]:
+        policies_state: dict[str, dict[str, Optional[int]]] = {}
+        for name, limit_khz in sorted(self.active_caps.items()):
+            policies_state[name] = {
+                "limit_khz": limit_khz,
+                "displaced_khz": self._displaced_caps.get(name),
+            }
+        if pending_policy is not None and pending_limit_khz is not None:
+            entry: dict[str, Optional[int]] = {
+                "limit_khz": pending_limit_khz,
+                "displaced_khz": self._displaced_caps.get(pending_policy),
+            }
+            if (
+                pending_previous_khz is not None
+                and pending_previous_khz != pending_limit_khz
+            ):
+                entry["previous_limit_khz"] = pending_previous_khz
+            policies_state[pending_policy] = entry
+        return policies_state
+
+    def _sync_limits_state(
+        self,
+        *,
+        pending_policy: Optional[str] = None,
+        pending_limit_khz: Optional[int] = None,
+        pending_previous_khz: Optional[int] = None,
+    ) -> None:
+        if self.dry_run:
+            return
+        policies_state = self._build_limits_state_payload(
+            pending_policy=pending_policy,
+            pending_limit_khz=pending_limit_khz,
+            pending_previous_khz=pending_previous_khz,
+        )
+        if not policies_state:
+            try:
+                self._limits_state_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                LOG.debug(
+                    "Unable to remove limits state file %s: %s",
+                    self._limits_state_path,
+                    exc,
+                )
+            return
+        write_limits_state_atomic(
+            self._limits_state_path,
+            {"version": 1, "policies": policies_state},
+        )
+
+    def _recover_persisted_caps(self) -> None:
+        """Adopt leftover CPU limits from a previous crashed instance if unchanged."""
+        if not self._limits_state_path.is_file():
+            return
+        try:
+            data = json.loads(self._limits_state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            LOG.warning(
+                "Ignoring unreadable limits state file %s: %s",
+                self._limits_state_path,
+                exc,
+            )
+            return
+        if not isinstance(data, dict):
+            return
+        policies_data = data.get("policies")
+        if not isinstance(policies_data, dict):
+            return
+
+        for name, entry in policies_data.items():
+            pol = self._policy_map.get(name)
+            if pol is None or not isinstance(entry, dict):
+                continue
+            limit_khz = entry.get("limit_khz")
+            if not isinstance(limit_khz, int) or isinstance(limit_khz, bool):
+                continue
+            prev_khz = entry.get("previous_limit_khz")
+            if prev_khz is not None and (
+                not isinstance(prev_khz, int) or isinstance(prev_khz, bool)
+            ):
+                prev_khz = None
+            displaced_khz = entry.get("displaced_khz")
+            if displaced_khz is not None and (
+                not isinstance(displaced_khz, int) or isinstance(displaced_khz, bool)
+            ):
+                displaced_khz = None
+
+            current = self._observed_limit(pol)
+            if current is None or current >= pol.max_freq:
+                continue
+            if current == limit_khz or (prev_khz is not None and current == prev_khz):
+                self.active_caps[name] = current
+                if (
+                    displaced_khz is not None
+                    and pol.min_freq <= displaced_khz < pol.max_freq
+                    and displaced_khz > current
+                ):
+                    self._displaced_caps[name] = displaced_khz
+                LOG.info(
+                    "Adopted persisted %s limit %d kHz after restart (displaced=%s)",
+                    name,
+                    current,
+                    self._displaced_caps.get(name),
+                )
+            else:
+                LOG.info(
+                    "Leaving %s at %d kHz (differs from persisted limit %d kHz)",
+                    name,
+                    current,
+                    limit_khz,
+                )
+
+        self._sync_limits_state()
 
     def record_smc_event(self, ts: Optional[float] = None) -> None:
         """Record an SMC thermal pressure sleep event directly (also used by tests)."""
@@ -1404,9 +1562,12 @@ class ThermalGuard:
         return None
 
     def _forget_cap(self, name: str) -> None:
+        had_cap = name in self.active_caps or name in self._displaced_caps
         self.active_caps.pop(name, None)
         self._last_cap_verify_ts.pop(name, None)
         self._displaced_caps.pop(name, None)
+        if had_cap:
+            self._sync_limits_state()
 
     def _apply_cap(
         self, policy: CpuPolicy, khz: int, now: float, *, before_profile: bool = False
@@ -1444,17 +1605,29 @@ class ThermalGuard:
 
         ceiling = self._release_ceiling(policy, budget) if relaxing else None
         target = min(ceiling, khz) if ceiling is not None else khz
+        wrote = False
         if current != target:
+            if target != ceiling:
+                self._sync_limits_state(
+                    pending_policy=name,
+                    pending_limit_khz=target,
+                    pending_previous_khz=previous,
+                )
             if not self.actions.write_scaling_max_freq(policy, target):
                 if current is not None and current != previous:
                     self._forget_cap(name)
+                elif target != ceiling:
+                    self._sync_limits_state()
                 return
             self.sysfs_writes += 1
+            wrote = True
         if target == ceiling:
             self._forget_cap(name)
             return
         if current != khz:
             self.active_caps[name] = khz
+            if wrote:
+                self._sync_limits_state()
             if before_profile:
                 self._last_cap_verify_ts.pop(name, None)
                 return

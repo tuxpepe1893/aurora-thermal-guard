@@ -1,6 +1,6 @@
 PREFIX ?= /usr
 DESTDIR ?=
-VERSION := 0.2.2
+VERSION := 0.2.3
 PKGNAME := aurora-thermal-guard
 
 LIBEXECDIR := $(PREFIX)/libexec/aurora
