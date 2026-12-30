@@ -5,7 +5,7 @@ import pytest
 from test_transitions import _at_minimum, _guard, _tick, _uncap
 
 
-@pytest.mark.parametrize("die", [90, 96, 108])
+@pytest.mark.parametrize("die", [99, 103, 108])
 @pytest.mark.parametrize("cooling", [False, True])
 def test_repair_unannounced_budget_release_at_next_sample(tmp_path, die, cooling):
     guard, actions, clock = _guard(tmp_path, profile="power-saver")
@@ -23,7 +23,7 @@ def test_repair_unannounced_budget_release_at_next_sample(tmp_path, die, cooling
     guard.cleanup()
 
 
-@pytest.mark.parametrize("die", [90, 96, 108])
+@pytest.mark.parametrize("die", [99, 103, 108])
 def test_clpc_masks_userspace_release(tmp_path, die):
     guard, actions, clock = _guard(tmp_path, profile="power-saver")
     effective_max = {p.name: p.max_freq for p in guard.policies}
@@ -52,10 +52,10 @@ def test_clpc_masks_userspace_release(tmp_path, die):
 def test_do_not_restore_displaced_limit_after_its_writer_exits(tmp_path):
     guard, actions, clock = _guard(tmp_path, profile="power-saver")
     actions.current_caps.update({"policy0": 3096000, "policy1": 2496000})
-    before = _tick(guard, clock, 0, 96)["active_caps_khz"]
+    before = _tick(guard, clock, 0, 103)["active_caps_khz"]
     assert len(before) == 2
     _uncap(guard, actions)
-    _tick(guard, clock, 5.0, 96)
+    _tick(guard, clock, 5.0, 103)
     assert actions.current_caps == before
     guard.cleanup()
     assert set(actions.releases) == set(before)
@@ -64,7 +64,7 @@ def test_do_not_restore_displaced_limit_after_its_writer_exits(tmp_path):
 def test_unannounced_release_during_critical_to_hot(tmp_path):
     guard, actions, clock = _guard(tmp_path, profile="power-saver")
     actions.current_caps.update({"policy0": 2088000, "policy1": 1860000})
-    _tick(guard, clock, 0, 96)
+    _tick(guard, clock, 0, 103)
     _tick(guard, clock, 1, 55)
     _uncap(guard, actions)
     _tick(guard, clock, 16, 55)
@@ -91,19 +91,19 @@ def test_sigterm_cleanup_releases_caps_masked_by_clpc_low_power(tmp_path):
     actions.read_scaling_max_freq = masked_read
     actions.release_profile_hold = release_hold_and_lift_clpc
 
-    # Tick 0: enters HOT, holds power-saver, writes 2616/2172 MHz userspace caps.
-    _tick(guard, clock, 0, 90)
+    # Tick 0: enters CRITICAL, holds power-saver, writes 1800/1476 MHz userspace caps.
+    _tick(guard, clock, 0, 103)
     assert actions.holding is True
-    assert actions.current_caps == {"policy0": 2616000, "policy1": 2172000}
+    assert actions.current_caps == {"policy0": 1800000, "policy1": 1476000}
 
     # Kernel apple-clpc low-power clamps effective readback below our caps.
     clpc_ceiling.update({"policy0": 1260000, "policy1": 1080000})
-    _tick(guard, clock, 0.5, 90)
+    _tick(guard, clock, 0.5, 103)
     assert guard.active_caps == {}
-    # Userspace request is still 2616/2172 MHz underneath CLPC's 1260/1080 MHz!
-    assert actions.current_caps == {"policy0": 2616000, "policy1": 2172000}
+    # Userspace request is still 1800/1476 MHz underneath CLPC's 1260/1080 MHz!
+    assert actions.current_caps == {"policy0": 1800000, "policy1": 1476000}
 
-    # SIGTERM cleanup must release power-saver hold first, reveal our 2616/2172
+    # SIGTERM cleanup must release power-saver hold first, reveal our 1800/1476
     # caps, and release both clusters cleanly to max_freq.
     guard.cleanup()
     assert actions.holding is False
@@ -111,8 +111,8 @@ def test_sigterm_cleanup_releases_caps_masked_by_clpc_low_power(tmp_path):
     assert actions.current_caps == {"policy0": 4464000, "policy1": 2892000}
 
 
-def test_normal_cooldown_releases_caps_masked_during_hot(tmp_path):
-    """After CLPC masks HOT caps, releasing hold in NORMAL unmasks and frees them."""
+def test_normal_cooldown_releases_caps_masked_during_critical(tmp_path):
+    """After CLPC masks CRITICAL caps, releasing hold unmasks and frees them."""
     guard, actions, clock = _guard(tmp_path, profile="balanced")
     clpc_ceiling = {"policy0": 4464000, "policy1": 2892000}
     orig_read = actions.read_scaling_max_freq
@@ -127,23 +127,26 @@ def test_normal_cooldown_releases_caps_masked_during_hot(tmp_path):
 
     actions.release_profile_hold = release_hold_and_lift
 
-    _tick(guard, clock, 0, 90)
-    assert actions.current_caps == {"policy0": 2616000, "policy1": 2172000}
+    _tick(guard, clock, 0, 103)
+    assert actions.current_caps == {"policy0": 1800000, "policy1": 1476000}
     clpc_ceiling.update({"policy0": 1260000, "policy1": 1080000})
-    _tick(guard, clock, 0.5, 90)
+    _tick(guard, clock, 0.5, 103)
 
-    # Cool down HOT -> WARM -> NORMAL while power-saver stays latched.
+    # Cool down CRITICAL -> HOT -> WARM -> NORMAL while power-saver stays latched.
     _tick(guard, clock, 1.0, 55)
-    _tick(guard, clock, 13.5, 55)  # HOT -> WARM
+    _tick(guard, clock, 16.5, 55)  # CRITICAL -> HOT
+    assert guard.tier == 2
+    _tick(guard, clock, 17.0, 55)
+    _tick(guard, clock, 29.5, 55)  # HOT -> WARM (starts 15s profile cooldown)
     assert guard.tier == 1
-    _tick(guard, clock, 14.0, 55)
-    _tick(guard, clock, 24.5, 55)  # WARM -> NORMAL
+    _tick(guard, clock, 30.0, 55)
+    _tick(guard, clock, 40.5, 55)  # WARM -> NORMAL
     assert guard.tier == 0
     assert actions.holding is True
 
-    # After profile_restore_cooldown_s (30 s), hold drops -> CLPC lifts ->
-    # guard detects its revealed 2616/2172 caps and releases both clusters!
-    _tick(guard, clock, 55.0, 55)
+    # After profile_restore_cooldown_s (15 s from HOT->WARM), hold drops -> CLPC lifts ->
+    # guard detects its revealed 1800/1476 caps and releases both clusters!
+    _tick(guard, clock, 45.0, 55)
     assert actions.holding is False
     assert set(actions.releases) == {"policy0", "policy1"}
     assert actions.current_caps == {"policy0": 4464000, "policy1": 2892000}
@@ -173,19 +176,19 @@ def test_crash_recovery_adopts_persisted_masked_caps(tmp_path):
     actions1.is_holding_profile = lambda: True
 
     guard1 = atg.ThermalGuard(cfg, paths=paths, actions=actions1, clock=clock)
-    guard1.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=atg.SensorReading(103.0, 35.0, 40.0), cpu_busy_pct=90.0)
     clpc_ceiling.update({"policy0": 1260000, "policy1": 1080000})
     clock.advance(0.5)
-    guard1.step(sensors=atg.SensorReading(90.0, 35.0, 40.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=atg.SensorReading(103.0, 35.0, 40.0), cpu_busy_pct=90.0)
     assert guard1.active_caps == {}
     assert (run_dir / "applied-limits.json").is_file()
     del guard1  # Crash without cleanup while masked
 
-    # Restart after CLPC low-power lifted (sysfs now shows our 2616/2172 caps).
+    # Restart after CLPC low-power lifted (sysfs now shows our 1800/1476 caps).
     guard2 = atg.ThermalGuard(
         cfg, paths=paths, actions=atg.SystemActions(paths, dry_run=False), clock=clock
     )
-    assert guard2.active_caps == {"policy0": 2616000, "policy1": 2172000}
+    assert guard2.active_caps == {"policy0": 1800000, "policy1": 1476000}
     guard2.step(sensors=atg.SensorReading(50.0, 35.0, 40.0), cpu_busy_pct=5.0)
     p0_val = int((paths.cpufreq_dir / "policy0" / "scaling_max_freq").read_text().strip())
     p1_val = int((paths.cpufreq_dir / "policy1" / "scaling_max_freq").read_text().strip())

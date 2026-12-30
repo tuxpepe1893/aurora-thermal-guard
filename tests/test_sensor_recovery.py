@@ -28,7 +28,7 @@ def test_partial_sensor_loss_blocks_cooldown_until_recovery(tmp_path):
     smc = paths.thermal_dir / "thermal_zone1" / "temp"
     assert guard.step(cpu_busy_pct=10)["tier"] == 0
     pmp.write_text("0")
-    smc.write_text("96000")
+    smc.write_text("103000")
     clock.advance(1)
     hot = guard.step(cpu_busy_pct=10)
     assert hot["tier"] == atg.TIER_CRITICAL

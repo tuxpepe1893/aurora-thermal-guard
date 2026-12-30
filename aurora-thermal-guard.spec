@@ -1,5 +1,5 @@
 Name:           aurora-thermal-guard
-Version:        0.2.3
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Active thermal protection daemon for fanless Apple Silicon Macs
 License:        MIT
@@ -60,6 +60,17 @@ install -D -p -m 0644 80-aurora-thermal-guard.preset %{buildroot}%{_presetdir}/8
 %{_presetdir}/80-aurora-thermal-guard.preset
 
 %changelog
+* Wed Dec 30 2026 David Tal <95068538+tuxpepe1893@users.noreply.github.com> - 0.3.0-1
+- Track and release userspace CPU frequency caps masked beneath tighter kernel
+  QoS ceilings (such as apple-clpc low-power) across cooldown, SIGTERM cleanup,
+  and crash recovery; release the power-saver hold before releasing CPU caps.
+- Read macsmc_hwmon thermal_pressure_level (mTPL 0..4) into sensor telemetry
+  and tier escalation/cooldown gating.
+- Align die thresholds and power-saver engagement (default power_saver_min_tier=3
+  CRITICAL) with macOS and kernel apple-pmp-thermal, and release latched
+  power-saver holds after stepping down to WARM so sustained workloads are not
+  trapped at apple-clpc low-power.
+
 * Tue Dec 29 2026 David Tal <95068538+tuxpepe1893@users.noreply.github.com> - 0.2.3-1
 - Persist applied CPU limits atomically under /run/aurora-thermal-guard/
   with RuntimeDirectoryPreserve=restart so a restarted daemon recovers and

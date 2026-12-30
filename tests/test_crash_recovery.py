@@ -36,9 +36,9 @@ def test_crash_recovery_restores_both_clusters_without_cleanup(tmp_path: Path):
     # Instance 1 throttles at 101 C using real SystemActions writing fake sysfs.
     actions1 = atg.SystemActions(paths, dry_run=False)
     guard1 = atg.ThermalGuard(cfg, paths=paths, actions=actions1, clock=clock)
-    guard1.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
     clock.advance(5.0)
-    guard1.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
 
     p0_path = paths.cpufreq_dir / "policy0" / "scaling_max_freq"
     p1_path = paths.cpufreq_dir / "policy1" / "scaling_max_freq"
@@ -84,7 +84,7 @@ def test_crash_recovery_leaves_externally_modified_limit_untouched(tmp_path: Pat
     guard1 = atg.ThermalGuard(
         cfg, paths=paths, actions=atg.SystemActions(paths), clock=clock
     )
-    guard1.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
     del guard1  # Crash without cleanup()
 
     p0_path = paths.cpufreq_dir / "policy0" / "scaling_max_freq"
@@ -123,7 +123,7 @@ def test_crash_recovery_preserves_displaced_baseline(tmp_path: Path):
     guard1 = atg.ThermalGuard(
         cfg, paths=paths, actions=atg.SystemActions(paths), clock=clock
     )
-    guard1.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
     assert int(p0_path.read_text().strip()) == 912000
     assert int(p1_path.read_text().strip()) == 900000
     del guard1  # Crash without cleanup()
@@ -161,7 +161,7 @@ def test_state_is_persisted_before_scaling_max_freq_write(tmp_path: Path):
 
     actions = RecordingActions()
     guard = atg.ThermalGuard(cfg, paths=paths, actions=actions, clock=clock)
-    guard.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
 
     assert len(seen_before_write) == 2
     for pol_name, khz, payload in seen_before_write:
@@ -232,13 +232,13 @@ def test_crash_recovery_while_still_hot_then_cooldown_releases_limits(tmp_path: 
     guard1 = atg.ThermalGuard(
         cfg, paths=paths, actions=atg.SystemActions(paths), clock=clock
     )
-    guard1.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard1.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
     del guard1  # Crash without cleanup()
 
     guard2 = atg.ThermalGuard(
         cfg, paths=paths, actions=atg.SystemActions(paths), clock=clock
     )
-    guard2.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard2.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
     assert guard2.tier == atg.TIER_EMERGENCY
 
     # Step down EMERGENCY -> CRITICAL -> HOT -> WARM -> NORMAL
@@ -265,7 +265,7 @@ def test_dry_run_does_not_touch_persisted_state(tmp_path: Path):
         disallow_performance_on_fanless=False,
     )
     guard = atg.ThermalGuard(cfg, paths=paths, dry_run=True, clock=tg.FakeClock())
-    guard.step(sensors=_sensor(101.0), cpu_busy_pct=90.0)
+    guard.step(sensors=_sensor(107.0), cpu_busy_pct=90.0)
     assert not (run_dir / "applied-limits.json").exists()
 
 

@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-VERSION = "0.2.3"
+VERSION = "0.3.0"
 DEFAULT_CONFIG_PATH = "/etc/aurora/thermal-guard.conf"
 DEFAULT_STATUS_PATH = "/run/aurora-thermal-guard/status.json"
 DEFAULT_LIMITS_STATE_FILENAME = "applied-limits.json"
@@ -122,8 +122,9 @@ class Config:
     disallow_performance_on_fanless: bool = True
     profile_check_interval_s: float = 5.0
     profile_method: str = "hold"
+    power_saver_min_tier: int = TIER_CRITICAL
     profile_retry_cooldown_s: float = 5.0
-    profile_restore_cooldown_s: float = 30.0
+    profile_restore_cooldown_s: float = 15.0
     release_max_cpu_busy_pct: float = 65.0
     rebound_bypass_s: float = 15.0
     cap_verify_interval_s: float = 5.0
@@ -131,39 +132,43 @@ class Config:
     status_file: str = DEFAULT_STATUS_PATH
     power_budget_status_file: str = DEFAULT_POWER_BUDGET_STATUS_PATH
 
-    tier1_die_c: float = 82.0
+    tier1_die_c: float = 94.0
     tier1_battery_c: float = 43.0
     tier1_board_c: float = 65.0
-    tier1_release_die_c: float = 76.0
+    tier1_mtpl: int = 1
+    tier1_release_die_c: float = 88.0
     tier1_release_battery_c: float = 41.0
     tier1_release_board_c: float = 60.0
-    tier1_enter_debounce_s: float = 2.0
+    tier1_enter_debounce_s: float = 5.0
     tier1_hold_s: float = 10.0
     tier1_p_ratio: float = 0.75
 
-    tier2_die_c: float = 88.0
+    tier2_die_c: float = 98.0
     tier2_battery_c: float = 45.0
     tier2_board_c: float = 70.0
-    tier2_release_die_c: float = 82.0
+    tier2_mtpl: int = 2
+    tier2_release_die_c: float = 92.0
     tier2_release_battery_c: float = 43.0
     tier2_release_board_c: float = 65.0
-    tier2_enter_debounce_s: float = 1.0
+    tier2_enter_debounce_s: float = 2.0
     tier2_hold_s: float = 12.0
     tier2_p_ratio: float = 0.59
     tier2_e_ratio: float = 0.76
 
-    tier3_die_c: float = 94.0
+    tier3_die_c: float = 102.0
     tier3_battery_c: float = 47.0
     tier3_board_c: float = 75.0
-    tier3_release_die_c: float = 86.0
+    tier3_mtpl: int = 3
+    tier3_release_die_c: float = 94.0
     tier3_release_battery_c: float = 44.0
     tier3_release_board_c: float = 68.0
     tier3_hold_s: float = 15.0
     tier3_p_ratio: float = 0.41
     tier3_e_ratio: float = 0.52
 
-    tier4_die_c: float = 100.0
-    tier4_release_die_c: float = 88.0
+    tier4_die_c: float = 106.0
+    tier4_mtpl: int = 4
+    tier4_release_die_c: float = 96.0
     tier4_release_battery_c: float = 44.0
     tier4_release_board_c: float = 68.0
     tier4_hold_s: float = 20.0
@@ -173,7 +178,7 @@ class Config:
     notify_cooldown_s: float = 60.0
     emergency_suspend: bool = True
     smc_sleep_grace_s: float = 15.0
-    emergency_die_suspend_c: float = 108.0
+    emergency_die_suspend_c: float = 110.0
     emergency_die_suspend_s: float = 10.0
     enable_journal_watcher: bool = True
 
@@ -209,6 +214,11 @@ def validate_config(cfg: Config) -> None:
     if cfg.profile_method not in VALID_PROFILE_METHODS:
         raise ConfigError(
             f"profile_method must be one of {VALID_PROFILE_METHODS}, got {cfg.profile_method!r}"
+        )
+
+    if cfg.power_saver_min_tier not in (0, TIER_HOT, TIER_CRITICAL, TIER_EMERGENCY):
+        raise ConfigError(
+            f"power_saver_min_tier must be 0 (off) or 2..4, got {cfg.power_saver_min_tier!r}"
         )
 
     for key in (
@@ -296,6 +306,10 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("Battery thresholds must be non-decreasing across tiers 1..3")
     if not (cfg.tier1_board_c <= cfg.tier2_board_c <= cfg.tier3_board_c):
         raise ConfigError("Board thresholds must be non-decreasing across tiers 1..3")
+    if cfg.tier1_mtpl < 1:
+        raise ConfigError(f"tier1_mtpl must be >= 1, got {cfg.tier1_mtpl}")
+    if not (cfg.tier1_mtpl <= cfg.tier2_mtpl <= cfg.tier3_mtpl <= cfg.tier4_mtpl):
+        raise ConfigError("mTPL thresholds must be non-decreasing across tiers 1..4")
 
 
 def load_config(path: str | Path, *, allow_missing: bool = False) -> Config:
@@ -472,6 +486,7 @@ class SensorReading:
     raw: dict[str, float] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     primary: set[str] = field(default_factory=set)
+    thermal_pressure: Optional[int] = None
 
 
 def _read_temp_c(
@@ -508,6 +523,7 @@ def read_sensors(
     die_vals: list[float] = []
     battery_vals: list[float] = []
     board_vals: list[float] = []
+    thermal_pressure: Optional[int] = None
     raw: dict[str, float] = {}
     errors: list[str] = []
 
@@ -545,6 +561,19 @@ def read_sensors(
                 continue
             if name not in ("apple_pmp", "macsmc_hwmon", "macsmc_soc_die", "macsmc_battery"):
                 continue
+            if name == "macsmc_hwmon":
+                tpl_path = hwmon / "thermal_pressure_level"
+                if tpl_path.exists():
+                    tpl_key = "hwmon:macsmc_hwmon:thermal_pressure_level"
+                    tpl = _read_int(tpl_path)
+                    if tpl is not None and 0 <= tpl <= 10:
+                        raw[tpl_key] = float(tpl)
+                        primary.add(tpl_key)
+                        thermal_pressure = (
+                            tpl if thermal_pressure is None else max(thermal_pressure, tpl)
+                        )
+                    else:
+                        errors.append(f"{tpl_key}: invalid or unreadable")
             try:
                 temp_files = sorted(hwmon.glob("temp*_input"))
             except OSError:
@@ -611,6 +640,7 @@ def read_sensors(
         raw=raw,
         errors=errors,
         primary=primary,
+        thermal_pressure=thermal_pressure,
     )
 
 
@@ -1311,6 +1341,7 @@ class ThermalGuard:
         self._unavailable_sensor_paths: set[Path] = set()
 
         self._emergency_die_since: Optional[float] = None
+        self._emergency_mtpl_since: Optional[float] = None
         self._last_ppd_check_ts: Optional[float] = None
         self._profile_stop: Optional[threading.Event] = None
         self._profile_pending: Optional[_ProfileCall] = None
@@ -1505,26 +1536,34 @@ class ThermalGuard:
         die = sensors.die_c
         bat = sensors.battery_c
         brd = sensors.board_c
+        mtpl = sensors.thermal_pressure
         c = self.cfg
 
-        if (die is not None and die >= c.tier4_die_c) or self._smc_active(now):
+        if (
+            (die is not None and die >= c.tier4_die_c)
+            or (mtpl is not None and mtpl >= c.tier4_mtpl)
+            or self._smc_active(now)
+        ):
             return TIER_EMERGENCY
         if (
             (die is not None and die >= c.tier3_die_c)
             or (bat is not None and bat >= c.tier3_battery_c)
             or (brd is not None and brd >= c.tier3_board_c)
+            or (mtpl is not None and mtpl >= c.tier3_mtpl)
         ):
             return TIER_CRITICAL
         if (
             (die is not None and die >= c.tier2_die_c)
             or (bat is not None and bat >= c.tier2_battery_c)
             or (brd is not None and brd >= c.tier2_board_c)
+            or (mtpl is not None and mtpl >= c.tier2_mtpl)
         ):
             return TIER_HOT
         if (
             (die is not None and die >= c.tier1_die_c)
             or (bat is not None and bat >= c.tier1_battery_c)
             or (brd is not None and brd >= c.tier1_board_c)
+            or (mtpl is not None and mtpl >= c.tier1_mtpl)
         ):
             return TIER_WARM
         return TIER_NORMAL
@@ -1537,16 +1576,21 @@ class ThermalGuard:
         die = sensors.die_c
         bat = sensors.battery_c
         brd = sensors.board_c
+        mtpl = sensors.thermal_pressure
         c = self.cfg
 
         def below(val: Optional[float], limit: float) -> bool:
             return val is None or val < limit
+
+        def mtpl_below(limit: int) -> bool:
+            return mtpl is None or mtpl < limit
 
         if tier == TIER_EMERGENCY:
             return (
                 below(die, c.tier4_release_die_c)
                 and below(bat, c.tier4_release_battery_c)
                 and below(brd, c.tier4_release_board_c)
+                and mtpl_below(c.tier4_mtpl)
                 and not self._smc_active(now)
             )
         if tier == TIER_CRITICAL:
@@ -1554,18 +1598,21 @@ class ThermalGuard:
                 below(die, c.tier3_release_die_c)
                 and below(bat, c.tier3_release_battery_c)
                 and below(brd, c.tier3_release_board_c)
+                and mtpl_below(c.tier3_mtpl)
             )
         if tier == TIER_HOT:
             return (
                 below(die, c.tier2_release_die_c)
                 and below(bat, c.tier2_release_battery_c)
                 and below(brd, c.tier2_release_board_c)
+                and mtpl_below(c.tier2_mtpl)
             )
         if tier == TIER_WARM:
             return (
                 below(die, c.tier1_release_die_c)
                 and below(bat, c.tier1_release_battery_c)
                 and below(brd, c.tier1_release_board_c)
+                and mtpl_below(c.tier1_mtpl)
             )
         return True
 
@@ -1877,7 +1924,7 @@ class ThermalGuard:
     def _profile_restore_pending(self) -> bool:
         return (
             self._profile_latched
-            and self.tier == TIER_NORMAL
+            and self.tier <= TIER_WARM
             and self._profile_restore_after_ts is not None
         )
 
@@ -2059,6 +2106,8 @@ class ThermalGuard:
             parts.append(f"battery {sensors.battery_c:.1f}C")
         if sensors.board_c is not None:
             parts.append(f"board {sensors.board_c:.1f}C")
+        if sensors.thermal_pressure is not None and sensors.thermal_pressure > 0:
+            parts.append(f"mTPL {sensors.thermal_pressure}")
         metrics = ", ".join(parts) or "elevated temperature"
         tier_name = TIER_NAMES[tier]
         self.actions.notify(
@@ -2089,6 +2138,24 @@ class ThermalGuard:
             self._emergency_die_since = None
 
         if (
+            sensors.thermal_pressure is not None
+            and sensors.thermal_pressure >= self.cfg.tier4_mtpl
+        ):
+            if self._emergency_mtpl_since is None:
+                self._emergency_mtpl_since = now
+            elif (now - self._emergency_mtpl_since) >= self.cfg.smc_sleep_grace_s:
+                LOG.critical(
+                    "SMC thermal pressure mTPL >= %d persisted for %.1fs; triggering suspend",
+                    self.cfg.tier4_mtpl,
+                    now - self._emergency_mtpl_since,
+                )
+                self.suspend_triggered = True
+                self.actions.suspend()
+                return
+        else:
+            self._emergency_mtpl_since = None
+
+        if (
             self._smc_active(now)
             and self._smc_first_event_ts is not None
             and (now - self._smc_first_event_ts) >= self.cfg.smc_sleep_grace_s
@@ -2110,20 +2177,28 @@ class ThermalGuard:
     ) -> None:
         self.last_tier_transition_ts = round(self.wall_clock(), 3)
         LOG.warning(
-            "Thermal tier transition: %s -> %s (die=%sC battery=%sC board=%sC)",
+            "Thermal tier transition: %s -> %s (die=%sC battery=%sC board=%sC mtpl=%s)",
             TIER_NAMES[old_tier],
             TIER_NAMES[new_tier],
             f"{sensors.die_c:.1f}" if sensors.die_c is not None else "n/a",
             f"{sensors.battery_c:.1f}" if sensors.battery_c is not None else "n/a",
             f"{sensors.board_c:.1f}" if sensors.board_c is not None else "n/a",
+            str(sensors.thermal_pressure) if sensors.thermal_pressure is not None else "n/a",
         )
-        # Latch power-saver enforcement whenever entering >= HOT.
-        if new_tier >= TIER_HOT:
+        # Latch power-saver enforcement when entering >= power_saver_min_tier.
+        ps_tier = self.cfg.power_saver_min_tier
+        if ps_tier > 0 and new_tier >= ps_tier:
             self._profile_latched = True
             self._profile_restore_after_ts = None
-        elif new_tier >= TIER_WARM and self._profile_restore_after_ts is not None:
-            # Re-escalation before cooldown finishes cancels pending restore.
-            self._profile_restore_after_ts = None
+        elif self._profile_latched:
+            if new_tier > old_tier and new_tier >= TIER_WARM:
+                # Re-escalation before cooldown finishes cancels pending restore.
+                self._profile_restore_after_ts = None
+            elif new_tier <= TIER_WARM and (ps_tier == 0 or new_tier < ps_tier):
+                if self._profile_restore_after_ts is None:
+                    self._profile_restore_after_ts = (
+                        now + self.cfg.profile_restore_cooldown_s
+                    )
 
         # Reset hold and entry debounce timers on transition.
         for t in self._below_release_since:
@@ -2133,10 +2208,11 @@ class ThermalGuard:
         if new_tier == TIER_NORMAL:
             self._release_all_caps()
             self._emergency_die_since = None
+            self._emergency_mtpl_since = None
             self.suspend_triggered = False
             if old_tier >= TIER_WARM:
                 self._last_release_ts = now
-            if self._profile_latched:
+            if self._profile_latched and self._profile_restore_after_ts is None:
                 self._profile_restore_after_ts = now + self.cfg.profile_restore_cooldown_s
 
     def _release_all_caps(self) -> None:
@@ -2163,15 +2239,24 @@ class ThermalGuard:
             )
             self.saved_profile = None
 
+        ps_tier = self.cfg.power_saver_min_tier
+
         # Check if a latched power-saver hold/profile is ready to release.
+        # Release once stepped down to WARM/NORMAL past cooldown so sustained
+        # workloads in WARM are not trapped indefinitely in apple-clpc low-power.
         if (
-            self.tier == TIER_NORMAL
-            and self._profile_latched
+            self._profile_latched
+            and self.tier <= TIER_WARM
+            and (ps_tier == 0 or self.tier < ps_tier)
             and not self._missing_groups
             and not self._missing_primary
             and self._profile_restore_after_ts is not None
             and now >= self._profile_restore_after_ts
-            and (busy_pct is None or busy_pct < self.cfg.release_max_cpu_busy_pct)
+            and (
+                self.tier == TIER_WARM
+                or busy_pct is None
+                or busy_pct < self.cfg.release_max_cpu_busy_pct
+            )
         ):
             if method == "hold":
                 if self.actions.is_holding_profile():
@@ -2205,8 +2290,8 @@ class ThermalGuard:
                     self._profile_restore_after_ts = None
                 return
 
-        # Keep power-saver enforced while in >= HOT or latched during WARM/cooldown.
-        want_power_saver = self.tier >= TIER_HOT or self._profile_latched
+        # Keep power-saver enforced while in >= power_saver_min_tier or latched during cooldown.
+        want_power_saver = (ps_tier > 0 and self.tier >= ps_tier) or self._profile_latched
         if not want_power_saver:
             return
 
@@ -2234,8 +2319,8 @@ class ThermalGuard:
             else:
                 self._last_profile_fail_ts = now
         else:
-            # Legacy 'set' mode: only re-enforce actively when tier >= HOT.
-            if self.tier >= TIER_HOT and self.active_profile != "power-saver":
+            # Legacy 'set' mode: only re-enforce actively when tier >= power_saver_min_tier.
+            if ps_tier > 0 and self.tier >= ps_tier and self.active_profile != "power-saver":
                 if not self._can_retry_profile(now):
                     return
                 prev_profile = self.active_profile
@@ -2413,6 +2498,7 @@ class ThermalGuard:
 
         if self.tier != TIER_EMERGENCY:
             self._emergency_die_since = None
+            self._emergency_mtpl_since = None
         elif not protect_now or triggered != TIER_EMERGENCY:
             self._check_emergency_suspend(now, reading)
 
@@ -2438,6 +2524,7 @@ class ThermalGuard:
                 "die_c": self._last_sensors.die_c,
                 "battery_c": self._last_sensors.battery_c,
                 "board_c": self._last_sensors.board_c,
+                "thermal_pressure": self._last_sensors.thermal_pressure,
                 "raw": dict(sorted(self._last_sensors.raw.items())),
                 "errors": list(self._last_sensors.errors),
                 "missing_groups": sorted(self._missing_groups),
@@ -2464,6 +2551,7 @@ class ThermalGuard:
     def _status_signature(status: dict) -> tuple:
         return (
             status["tier"],
+            status["sensors"]["thermal_pressure"],
             tuple(status["sensors"]["missing_groups"]),
             tuple(status["sensors"]["missing_primary"]),
             tuple(sorted(status["active_caps_khz"].items())),
