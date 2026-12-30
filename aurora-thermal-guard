@@ -1280,6 +1280,8 @@ class ThermalGuard:
         self.tier: int = TIER_NORMAL
         self.active_caps: dict[str, int] = {}
         self._displaced_caps: dict[str, int] = {}
+        self._masked_caps: dict[str, int] = {}
+        self._masked_displaced: dict[str, int] = {}
         self.active_profile: Optional[str] = None
         self.saved_profile: Optional[str] = None
         self.performance_demotions: int = 0
@@ -1356,6 +1358,17 @@ class ThermalGuard:
             policies_state[pending_policy] = entry
         return policies_state
 
+    def _build_masked_limits_payload(self) -> dict[str, dict[str, Optional[int]]]:
+        masked_state: dict[str, dict[str, Optional[int]]] = {}
+        for name, limit_khz in sorted(self._masked_caps.items()):
+            if name in self.active_caps:
+                continue
+            masked_state[name] = {
+                "limit_khz": limit_khz,
+                "displaced_khz": self._masked_displaced.get(name),
+            }
+        return masked_state
+
     def _sync_limits_state(
         self,
         *,
@@ -1370,7 +1383,10 @@ class ThermalGuard:
             pending_limit_khz=pending_limit_khz,
             pending_previous_khz=pending_previous_khz,
         )
-        if not policies_state:
+        masked_state = self._build_masked_limits_payload()
+        if pending_policy is not None:
+            masked_state.pop(pending_policy, None)
+        if not policies_state and not masked_state:
             try:
                 self._limits_state_path.unlink()
             except FileNotFoundError:
@@ -1382,10 +1398,10 @@ class ThermalGuard:
                     exc,
                 )
             return
-        write_limits_state_atomic(
-            self._limits_state_path,
-            {"version": 1, "policies": policies_state},
-        )
+        payload: dict[str, object] = {"version": 1, "policies": policies_state}
+        if masked_state:
+            payload["masked_policies"] = masked_state
+        write_limits_state_atomic(self._limits_state_path, payload)
 
     def _recover_persisted_caps(self) -> None:
         """Adopt leftover CPU limits from a previous crashed instance if unchanged."""
@@ -1403,12 +1419,21 @@ class ThermalGuard:
         if not isinstance(data, dict):
             return
         policies_data = data.get("policies")
+        masked_data = data.get("masked_policies")
         if not isinstance(policies_data, dict):
-            return
+            policies_data = {}
+        if not isinstance(masked_data, dict):
+            masked_data = {}
 
-        for name, entry in policies_data.items():
+        combined: dict[str, dict] = {}
+        for source in (masked_data, policies_data):
+            for name, entry in source.items():
+                if isinstance(entry, dict):
+                    combined[name] = entry
+
+        for name, entry in combined.items():
             pol = self._policy_map.get(name)
-            if pol is None or not isinstance(entry, dict):
+            if pol is None:
                 continue
             limit_khz = entry.get("limit_khz")
             if not isinstance(limit_khz, int) or isinstance(limit_khz, bool):
@@ -1561,13 +1586,26 @@ class ThermalGuard:
             return current
         return None
 
-    def _forget_cap(self, name: str) -> None:
+    def _forget_cap(self, name: str, *, clear_masked: bool = False) -> None:
         had_cap = name in self.active_caps or name in self._displaced_caps
         self.active_caps.pop(name, None)
         self._last_cap_verify_ts.pop(name, None)
         self._displaced_caps.pop(name, None)
+        if clear_masked:
+            had_cap = had_cap or name in self._masked_caps or name in self._masked_displaced
+            self._masked_caps.pop(name, None)
+            self._masked_displaced.pop(name, None)
         if had_cap:
             self._sync_limits_state()
+
+    def _mask_cap(self, name: str, limit_khz: int) -> None:
+        """Remember our written cap when a tighter kernel ceiling masks readback."""
+        self._masked_caps[name] = limit_khz
+        displaced = self._displaced_caps.get(name)
+        if displaced is not None:
+            self._masked_displaced[name] = displaced
+        else:
+            self._masked_displaced.pop(name, None)
 
     def _apply_cap(
         self, policy: CpuPolicy, khz: int, now: float, *, before_profile: bool = False
@@ -1585,23 +1623,58 @@ class ThermalGuard:
         relaxing = previous is not None and khz > previous
         budget = self._read_power_budget_cap(policy) if relaxing else None
         current = previous if self.dry_run else self._observed_limit(policy)
+        reclaimed_masked = False
         if current is None:
             # An unavailable read cannot justify relaxing an existing limit.
             # Always attempt a newly required emergency restriction.
             if previous is not None and khz >= previous:
                 return
         elif current != previous:
-            if current <= khz:
-                # Someone else already supplies the required limit. Recheck on
-                # the next sample in case their request disappears meanwhile.
+            masked = self._masked_caps.get(name)
+            if masked is not None and current == masked:
+                # Kernel ceiling lifted and exposed our own written cap.
+                self._masked_caps.pop(name, None)
+                displaced = self._masked_displaced.pop(name, None)
+                if displaced is not None:
+                    self._displaced_caps[name] = displaced
+                else:
+                    self._displaced_caps.pop(name, None)
+                reclaimed_masked = True
+                if current <= khz:
+                    if current == khz:
+                        self.active_caps[name] = khz
+                        self._sync_limits_state()
+                        if before_profile:
+                            self._last_cap_verify_ts.pop(name, None)
+                        else:
+                            self._last_cap_verify_ts[name] = now
+                        return
+                    # Our revealed cap is tighter than the relaxed target (e.g.
+                    # after stepping down HOT->WARM while masked): treat as our
+                    # active cap so we can relax cleanly to khz/ceiling.
+                    previous = current
+                    relaxing = True
+                    budget = self._read_power_budget_cap(policy)
+            elif current <= khz:
+                # A tighter ceiling (kernel QoS such as apple-clpc low-power or
+                # another writer) now supplies the required limit. Retain our
+                # previously written cap in _masked_caps so it can still be
+                # released once a kernel ceiling lifts, while relinquishing
+                # active ownership until then.
+                if previous is not None and current < previous:
+                    self._mask_cap(name, previous)
                 self._forget_cap(name)
                 return
-            if current < policy.max_freq:
-                self._displaced_caps[name] = current
             else:
-                # A separate writer dropped the shared userspace request.
-                # Do not restore its old limit after our next write.
-                self._displaced_caps.pop(name, None)
+                if masked is not None and current > masked:
+                    self._masked_caps.pop(name, None)
+                    self._masked_displaced.pop(name, None)
+                if current < policy.max_freq:
+                    self._displaced_caps[name] = current
+                else:
+                    # A separate writer dropped the shared userspace request.
+                    # Do not restore its old limit after our next write.
+                    self._displaced_caps.pop(name, None)
 
         ceiling = self._release_ceiling(policy, budget) if relaxing else None
         target = min(ceiling, khz) if ceiling is not None else khz
@@ -1615,18 +1688,20 @@ class ThermalGuard:
                 )
             if not self.actions.write_scaling_max_freq(policy, target):
                 if current is not None and current != previous:
-                    self._forget_cap(name)
+                    self._forget_cap(name, clear_masked=reclaimed_masked)
                 elif target != ceiling:
                     self._sync_limits_state()
                 return
             self.sysfs_writes += 1
             wrote = True
+            self._masked_caps.pop(name, None)
+            self._masked_displaced.pop(name, None)
         if target == ceiling:
-            self._forget_cap(name)
+            self._forget_cap(name, clear_masked=True)
             return
-        if current != khz:
+        if current != khz or reclaimed_masked:
             self.active_caps[name] = khz
-            if wrote:
+            if wrote or reclaimed_masked:
                 self._sync_limits_state()
             if before_profile:
                 self._last_cap_verify_ts.pop(name, None)
@@ -1879,7 +1954,11 @@ class ThermalGuard:
             if current is None:
                 return False
             if current != previous:
-                # A different writer has already taken over.
+                # If a tighter kernel QoS (such as our own power-saver hold) is
+                # currently masking our written cap, remember it so it is
+                # released once that kernel ceiling lifts.
+                if current < previous:
+                    self._mask_cap(policy.name, previous)
                 return True
         if ceiling == previous:
             return True
@@ -1895,6 +1974,65 @@ class ThermalGuard:
         if ok:
             self.sysfs_writes += 1
         return ok
+
+    def _release_masked_caps(
+        self,
+        *,
+        exclude: Optional[set[str]] = None,
+        keep_unmatched: bool = True,
+    ) -> None:
+        """Release previously masked caps once their kernel QoS ceiling lifts."""
+        if not self._masked_caps:
+            return
+        changed = False
+        for pol_name in list(self._masked_caps):
+            if exclude and pol_name in exclude:
+                continue
+            masked_khz = self._masked_caps[pol_name]
+            pol = self._policy_map.get(pol_name)
+            if pol is None or self.dry_run:
+                self._masked_caps.pop(pol_name, None)
+                self._masked_displaced.pop(pol_name, None)
+                changed = True
+                continue
+            current = self._observed_limit(pol)
+            if current is None:
+                continue
+            if current == masked_khz:
+                displaced = self._masked_displaced.get(pol_name)
+                budget = self._read_power_budget_cap(pol)
+                values = (displaced, budget)
+                ceiling = min((v for v in values if v is not None), default=None)
+                if ceiling == masked_khz:
+                    ok = True
+                elif ceiling is not None:
+                    LOG.info(
+                        "Restoring unmasked %s to cooperative cap %d kHz",
+                        pol.name,
+                        ceiling,
+                    )
+                    ok = self.actions.write_scaling_max_freq(pol, ceiling)
+                    if ok:
+                        self.sysfs_writes += 1
+                else:
+                    LOG.info(
+                        "Releasing unmasked %s cap %d kHz",
+                        pol.name,
+                        masked_khz,
+                    )
+                    ok = self.actions.release_scaling_max_freq(pol)
+                    if ok:
+                        self.sysfs_writes += 1
+                if ok:
+                    self._masked_caps.pop(pol_name, None)
+                    self._masked_displaced.pop(pol_name, None)
+                    changed = True
+            elif current > masked_khz or not keep_unmatched:
+                self._masked_caps.pop(pol_name, None)
+                self._masked_displaced.pop(pol_name, None)
+                changed = True
+        if changed:
+            self._sync_limits_state()
 
     def _rebound_bypass_active(self, now: float) -> bool:
         if self._last_release_ts is None:
@@ -2263,9 +2401,12 @@ class ThermalGuard:
                     pol = self._policy_map.get(pol_name)
                     if pol is not None and self._release_policy(pol):
                         self._forget_cap(pol_name)
-        elif old_tier == TIER_NORMAL and self.active_caps:
-            # A failed release stays owned until a valid observation permits it.
-            self._release_all_caps()
+            self._release_masked_caps(exclude=set(caps), keep_unmatched=True)
+        else:
+            if old_tier == TIER_NORMAL and self.active_caps:
+                # A failed release stays owned until a valid observation permits it.
+                self._release_all_caps()
+            self._release_masked_caps(keep_unmatched=True)
 
         if self.tier >= TIER_CRITICAL:
             self._maybe_notify(now, self.tier, reading)
@@ -2362,24 +2503,36 @@ class ThermalGuard:
             LOG.warning("Profile helper did not drain before cleanup")
         if self.journal_watcher is not None:
             self.journal_watcher.stop()
-        if self.active_caps:
-            LOG.info("Releasing active CPU frequency caps on shutdown")
-            self._release_all_caps()
-            if self.active_caps:
-                LOG.warning("Could not verify or release %d CPU limits", len(self.active_caps))
+        released_profile = False
         if self.cfg.profile_method == "hold":
             if self.actions.is_holding_profile():
                 LOG.info("Releasing power-saver profile hold on shutdown")
                 self.actions.release_profile_hold()
                 self.profile_writes += 1
+                released_profile = True
         elif self.saved_profile == "balanced" and self.active_profile == "power-saver":
             LOG.info("Restoring saved 'balanced' profile on shutdown")
             if self.actions.set_profile("balanced"):
                 self.active_profile = "balanced"
                 self.profile_writes += 1
+                released_profile = True
         self.saved_profile = None
         self._profile_latched = False
         self._profile_restore_after_ts = None
+        if released_profile and not self.dry_run and (self.active_caps or self._masked_caps):
+            # Allow PPD -> apple-clpc to drop its low-power kernel QoS ceiling
+            # before reading back scaling_max_freq to release our caps.
+            for _ in range(20):
+                if self.actions.read_sysfs_profile() != "power-saver":
+                    break
+                time.sleep(0.025)
+        if self.active_caps:
+            LOG.info("Releasing active CPU frequency caps on shutdown")
+            self._release_all_caps()
+            if self.active_caps:
+                LOG.warning("Could not verify or release %d CPU limits", len(self.active_caps))
+        if self._masked_caps:
+            self._release_masked_caps(keep_unmatched=False)
 
     def run(self, stop_event: threading.Event) -> int:
         if not self.active:
